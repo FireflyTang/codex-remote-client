@@ -13,8 +13,10 @@ BUF := $(BIN_DIR)/buf
 PROTOC_GEN_GO_VERSION := 1.36.11
 PROTOC_GEN_GO := $(BIN_DIR)/protoc-gen-go
 CLIENT_BIN := $(BIN_DIR)/codex-remote-client
+WEB_DIR := $(CURDIR)/web
+NPM := npm
 
-.PHONY: tools proto-lint proto-compile proto-generate generate test check build clean-tools
+.PHONY: tools proto-lint proto-compile proto-generate generate test check build clean-tools web-install web-test web-wasm web-build web-dev web-check
 
 tools: $(GO) $(BUF) $(PROTOC_GEN_GO)
 
@@ -52,6 +54,30 @@ test: $(GO)
 build: $(GO)
 	@mkdir -p $(BIN_DIR)
 	$(GO) build -o $(CLIENT_BIN) ./cmd/codex-remote-client
+
+web-install:
+	cd $(WEB_DIR) && $(NPM) ci
+
+web-test: web-install
+	cd $(WEB_DIR) && $(NPM) test
+
+web-wasm: $(GO)
+	GO_BIN=$(GO) ./scripts/build-web-wasm.sh
+
+web-build: web-install web-wasm
+	cd $(WEB_DIR) && $(NPM) run build
+
+web-dev: web-install web-wasm
+	@echo 'Codex Remote Web will listen on all interfaces (HTTP, port 4173).'
+	@echo '  Local:     http://127.0.0.1:4173'
+	@echo '  LAN:       http://<this-machine-LAN-IP>:4173'
+	@echo '  Tailscale: http://<this-machine-Tailscale-IP>:4173'
+	@for ip in $$(hostname -I 2>/dev/null); do echo "  Detected:  http://$$ip:4173"; done
+	cd $(WEB_DIR) && $(NPM) run dev
+
+# This is deterministic local coverage only. It deliberately does not attempt
+# a real interactive Tailnet login or require a reachable Host.
+web-check: web-test web-build
 
 check: proto-lint proto-compile proto-generate test
 

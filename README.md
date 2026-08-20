@@ -1,10 +1,62 @@
 # Codex Remote Client
 
-A Linux reference client for controlling native Codex sessions through a
-Codex Remote Host.
+Functionality-first clients for controlling native Codex sessions through a
+Codex Remote Host. The repository contains a Linux reference CLI and a Web
+demo with an embedded Tailscale userspace node.
 
-This functionality-first client provides a human-friendly interactive shell
-and one-shot commands for all Codex Remote v1 Host RPCs.
+## Web demo
+
+The Web client provides a graphical workspace for normal use: connect to one
+Host, switch between multiple Codex sessions, create or import a session,
+start and stop turns, follow structured output, and answer approval or user
+input requests. Host turns continue when the browser disconnects; reconnecting
+restores watched state when the browser is able to run again.
+
+Start the development server:
+
+```bash
+make web-dev
+```
+
+The development server listens on all interfaces. Open it using whichever
+address reaches the development machine:
+
+- local browser: `http://127.0.0.1:4173`
+- another LAN device: `http://<LAN-IP>:4173`
+- another Tailnet device: `http://<Tailscale-IP>:4173`
+
+Then enter the Host endpoint such as
+`ws://devbox.example.ts.net/connect`, and click **连接 Host**. On first use,
+wait for **打开 Tailscale 登录** to appear, click it, finish login in the new
+tab, and return to the workbench. The login page is never opened
+automatically.
+
+This is plain HTTP for the functionality-first personal demo. Binding the Vite
+development server broadly does not add application authentication or HTTPS;
+run it only on networks where you intend other devices to reach it.
+
+Build or check the Web client with:
+
+```bash
+make web-build
+make web-check
+./scripts/web-blackbox.sh
+```
+
+`web-check` runs Web unit tests and builds the real Go/WASM artifact. The
+black-box script is independent of a real Host: it drives the production Web
+build in Chrome through a separate fake WebSocket server. Neither command
+performs a real interactive Tailnet login.
+
+See [the Web usage guide](docs/web_usage.md) and
+[the Tailnet transport notes](docs/web_transport.md). A loopback-only direct
+mode is available for local development; normal use always goes through the
+embedded Tailnet transport.
+
+## Linux reference client
+
+The Linux client provides a human-friendly interactive shell and one-shot
+commands for all Codex Remote v1 Host RPCs.
 
 ## Connection model
 
@@ -80,7 +132,12 @@ local development and black-box tests; normal use goes through embedded
 
 ## Current scope
 
-This is currently a Linux reference client. Unit and independent fake-Host
-tests are included, but validation against a real Codex Remote Host over a real
-tailnet is still a follow-up integration step. The browser client with embedded
-Tailscale/WASM is planned separately and is not implemented here yet.
+Both clients target a personal Linux-hosted demo. Unit tests and independent
+fake-Host black-box tests are included. Validation of the Web client against a
+real Codex Remote Host over a real Tailnet is still a follow-up integration
+step.
+
+The current Host protocol does not provide session rename, session deletion,
+or arbitrary workspace file browsing. The Web UI therefore does not expose
+those actions yet; it can display file changes and diffs already carried by
+turn events.

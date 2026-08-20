@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.vite/
+/public/codex-remote-tailnet.wasm
+/public/wasm_exec.js

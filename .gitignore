@@ -1,0 +1,4 @@
+/.tools/
+/codex-remote-client
+/dist/
+*.test

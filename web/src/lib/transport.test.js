@@ -74,6 +74,33 @@ describe("HostTransport", () => {
     transport.close();
   });
 
+  it("accepts ServerHello when ProtoJSON omits the zero protocol minor", async () => {
+    const socket = new FakeSocket();
+    socket.readyState = 1;
+    socket.send = function send(raw) {
+      this.sent.push(JSON.parse(raw));
+      this.emit("message", { data: JSON.stringify({
+        serverHello: { ...hello.serverHello, protocolVersion: { major: 1 } },
+      }) });
+    };
+    const transport = new HostTransport({ socketFactory: () => socket, clientId: "client", clientRunId: "run" });
+    await expect(transport.connect("ws://127.0.0.1/connect")).resolves.toMatchObject({ protocolVersion: { major: 1 } });
+    transport.close();
+  });
+
+  it("rejects ServerHello with an explicit nonzero protocol minor", async () => {
+    const socket = new FakeSocket();
+    socket.readyState = 1;
+    socket.send = function send(raw) {
+      this.sent.push(JSON.parse(raw));
+      this.emit("message", { data: JSON.stringify({
+        serverHello: { ...hello.serverHello, protocolVersion: { major: 1, minor: 1 } },
+      }) });
+    };
+    const transport = new HostTransport({ socketFactory: () => socket, clientId: "client", clientRunId: "run" });
+    await expect(transport.connect("ws://127.0.0.1/connect")).rejects.toThrow("Host protocol must be 1.0");
+  });
+
   it("removes the hello listeners when sending ClientHello fails", async () => {
     const socket = new FakeSocket();
     socket.readyState = 1;

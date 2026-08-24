@@ -1,0 +1,15 @@
+package derphttp
+
+import (
+	"testing"
+
+	"tailscale.com/tailcfg"
+)
+
+func TestCodexRemoteWebSocketURLHonorsPort(t *testing.T) {
+	c := new(Client)
+	node := &tailcfg.DERPNode{HostName: "derp.example.test", DERPPort: 57991}
+	if got, want := c.urlString(node), "https://derp.example.test:57991/derp"; got != want {
+		t.Fatalf("urlString() = %q; want %q", got, want)
+	}
+}

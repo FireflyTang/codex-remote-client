@@ -87,7 +87,8 @@ export class HostTransport {
           if (framePayload(frame) !== "serverHello") throw new Error("first Host frame is not ServerHello");
           const hello = frame.serverHello;
           if (!hello.connectionId || !hello.hostId || !hello.hostRunId || !hello.runtime || !hello.capabilities) throw new Error("ServerHello is incomplete");
-          if (hello.protocolVersion?.major !== 1 || hello.protocolVersion?.minor !== 0) throw new Error("Host protocol must be 1.0");
+          const protocolMinor = hello.protocolVersion?.minor;
+          if (hello.protocolVersion?.major !== 1 || (protocolMinor !== undefined && protocolMinor !== 0)) throw new Error("Host protocol must be 1.0");
           if (!hello.heartbeatIntervalMs || !hello.connectionTimeoutMs || !hello.maxFrameBytes) throw new Error("ServerHello timing and frame limits must be nonzero");
           if (BigInt(hello.connectionTimeoutMs) <= BigInt(hello.heartbeatIntervalMs)) throw new Error("connection timeout must exceed heartbeat interval");
           resolve(hello);

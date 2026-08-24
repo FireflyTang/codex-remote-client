@@ -1,5 +1,5 @@
 import { HostTransport } from "./transport.js";
-import { acceptWatch, applyEvent, clone } from "./reducer.js";
+import { acceptWatch, applyEvent, clone, handoffRetainedTurn, mergeHistorySnapshots } from "./reducer.js";
 import { createLoopbackWebSocketAdapter } from "./loopback-socket.js";
 
 const ACTIVE = new Set([
@@ -17,6 +17,12 @@ function safeStorage(storage) {
     get(key) { try { return storage?.getItem(key); } catch { return null; } },
     set(key, value) { try { storage?.setItem(key, value); } catch { /* storage is an enhancement */ } },
   };
+}
+
+function isUnmaterializedHistoryError(error) {
+  const message = error?.message || "";
+  return /not materialized yet/i.test(message)
+    && /includeTurns is unavailable before first user message/i.test(message);
 }
 
 function initialState(storage) {
@@ -47,6 +53,7 @@ export function createCodexRemoteController(options = {}) {
   const listeners = new Set();
   const entries = new Map();
   const watchFlights = new Map();
+  const historyGenerations = new Map();
   let unsubscribeTailnet = null;
 
   function publish(mutator) {
@@ -151,14 +158,16 @@ export function createCodexRemoteController(options = {}) {
     return transport;
   }
 
-  async function rpc(operation, payload) {
+  async function rpc(operation, payload, { suppressErrorWhen } = {}) {
     try {
       return await requireTransport().request(operation, payload, randomId(operation));
     } catch (error) {
-      publish((next) => {
-        next.rpcErrors.push({ operation, message: error.message, detail: clone(error.detail), at: now() });
-        next.rpcErrors = next.rpcErrors.slice(-20);
-      });
+      if (!suppressErrorWhen?.(error)) {
+        publish((next) => {
+          next.rpcErrors.push({ operation, message: error.message, detail: clone(error.detail), at: now() });
+          next.rpcErrors = next.rpcErrors.slice(-20);
+        });
+      }
       throw error;
     }
   }
@@ -204,13 +213,36 @@ export function createCodexRemoteController(options = {}) {
       return result;
     },
     async refreshHistory(codexId, page = {}) {
+      const generation = (historyGenerations.get(codexId) || 0) + 1;
+      historyGenerations.set(codexId, generation);
       publish((next) => { next.historyByCodex[codexId] = { ...(next.historyByCodex[codexId] || {}), loading: true, error: null }; });
       try {
-        const result = await rpc("listHistory", { codexId, page: { pageSize: page.pageSize || 100, ...(page.pageToken ? { pageToken: page.pageToken } : {}) } });
+        const result = await rpc(
+          "listHistory",
+          { codexId, page: { pageSize: page.pageSize || 100, ...(page.pageToken ? { pageToken: page.pageToken } : {}) } },
+          { suppressErrorWhen: (error) => generation !== historyGenerations.get(codexId) || isUnmaterializedHistoryError(error) },
+        );
         const history = result.history || { codexId, turns: [] };
-        publish((next) => { next.historyByCodex[codexId] = { ...clone(history), loading: false, error: null, nextPageToken: history.page?.nextPageToken || "" }; });
+        if (generation !== historyGenerations.get(codexId)) return history;
+        const mergedHistory = mergeHistorySnapshots(state.historyByCodex[codexId], history);
+        const current = entries.get(codexId);
+        const handoff = handoffRetainedTurn(current?.view, mergedHistory);
+        if (handoff.handedOff) entries.set(codexId, { ...current, view: handoff.view });
+        publish((next) => {
+          next.historyByCodex[codexId] = { ...clone(handoff.history), loading: false, error: null, nextPageToken: history.page?.nextPageToken || "" };
+          if (handoff.handedOff) next.viewsByCodex[codexId] = clone(handoff.view);
+        });
         return history;
       } catch (error) {
+        if (generation !== historyGenerations.get(codexId)) throw error;
+        if (isUnmaterializedHistoryError(error)) {
+          const history = {
+            ...mergeHistorySnapshots(state.historyByCodex[codexId], { codexId, turns: [], historyComplete: true }),
+            loading: false, error: null, nextPageToken: "",
+          };
+          publish((next) => { next.historyByCodex[codexId] = clone(history); });
+          return history;
+        }
         publish((next) => { next.historyByCodex[codexId] = { ...(next.historyByCodex[codexId] || {}), loading: false, error: error.message }; });
         throw error;
       }

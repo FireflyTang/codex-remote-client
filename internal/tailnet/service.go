@@ -83,6 +83,9 @@ func New(cfg Config) (*Service, error) {
 	if strings.TrimSpace(cfg.StateDir) == "" {
 		return nil, errors.New("tailnet state directory is required")
 	}
+	if err := installDirectProxyPolicy(); err != nil {
+		return nil, err
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = log.New(os.Stderr, "tailnet: ", log.LstdFlags)
 	}

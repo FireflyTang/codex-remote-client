@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,19 +41,30 @@ func (p *peer) send(value any) error {
 }
 
 type fixture struct {
-	mu          sync.Mutex
-	hostRun     int
-	connection  int
-	peers       map[int]*peer
-	codexes     map[string]map[string]any
-	heads       map[string]uint64
-	events      map[string][]map[string]any
-	watches     map[int]map[string]bool
-	requests    []map[string]any
-	watchLog    []map[string]any
-	clientHello []map[string]any
-	pongs       int
-	nextError   string
+	mu             sync.Mutex
+	hostRun        int
+	connection     int
+	peers          map[int]*peer
+	codexes        map[string]map[string]any
+	heads          map[string]uint64
+	events         map[string][]map[string]any
+	watches        map[int]map[string]bool
+	requests       []map[string]any
+	watchLog       []map[string]any
+	clientHello    []map[string]any
+	pongs          int
+	nextError      string
+	historyErrors  map[string]string
+	materialized   map[string]bool
+	firstPrompts   map[string]string
+	historyHandoff map[string]historyHandoff
+	historyReplies map[string]int
+	terminalTurns  map[string]map[string]any
+}
+
+type historyHandoff struct {
+	delay  time.Duration
+	result string
 }
 
 func main() {
@@ -73,6 +85,9 @@ func main() {
 	mux.HandleFunc("/admin/malformed", f.adminMalformed)
 	mux.HandleFunc("/admin/fail-next", f.adminFailNext)
 	mux.HandleFunc("/admin/emit-offline", f.adminEmitOffline)
+	mux.HandleFunc("/admin/history-error", f.adminHistoryError)
+	mux.HandleFunc("/admin/history-handoff", f.adminHistoryHandoff)
+	mux.HandleFunc("/admin/emit-warning-noise", f.adminEmitWarningNoise)
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	if *webRoot != "" {
 		root, err := filepath.Abs(*webRoot)
@@ -90,7 +105,7 @@ func main() {
 
 func newFixture() *fixture {
 	return &fixture{
-		hostRun: 1, peers: map[int]*peer{}, watches: map[int]map[string]bool{}, heads: map[string]uint64{"codex-alpha": 0, "codex-beta": 0}, events: map[string][]map[string]any{},
+		hostRun: 1, peers: map[int]*peer{}, watches: map[int]map[string]bool{}, heads: map[string]uint64{"codex-alpha": 0, "codex-beta": 0}, events: map[string][]map[string]any{}, historyErrors: map[string]string{}, materialized: map[string]bool{"codex-alpha": true, "codex-beta": true}, firstPrompts: map[string]string{}, historyHandoff: map[string]historyHandoff{}, historyReplies: map[string]int{}, terminalTurns: map[string]map[string]any{},
 		codexes: map[string]map[string]any{
 			"codex-alpha": codex("codex-alpha", "Alpha workspace", "/work/alpha", "CODEX_STATUS_IDLE", ms()),
 			"codex-beta":  codex("codex-beta", "Beta approvals", "/work/beta", "CODEX_STATUS_WAITING_FOR_APPROVAL", msOffset(-1000)),
@@ -190,6 +205,7 @@ func (f *fixture) handleRequest(connectionID int, p *peer, raw json.RawMessage) 
 	}
 
 	result := map[string]any{}
+	historyCodexID := ""
 	switch operation {
 	case "getHost":
 		result = map[string]any{"host": hostInfo(), "capabilities": capabilities()}
@@ -207,14 +223,30 @@ func (f *fixture) handleRequest(connectionID int, p *peer, raw json.RawMessage) 
 		f.mu.Unlock()
 		result = map[string]any{"codexes": items, "page": map[string]any{}}
 	case "listDirectories":
-		result = map[string]any{"parentPath": "/work", "directories": []any{map[string]any{"name": "alpha", "path": "/work/alpha"}, map[string]any{"name": "new-project", "path": "/work/new-project"}}, "page": map[string]any{}}
+		parent := text(payload["parentPath"], "/")
+		directories, code, message := directoryListing(parent)
+		if code != "" {
+			_ = p.send(response(requestID, "error", map[string]any{"code": code, "message": message, "metadata": map[string]any{"path": parent}}))
+			return
+		}
+		result = map[string]any{"parentPath": parent, "directories": directories, "page": map[string]any{}}
 	case "listSessionCandidates":
-		result = map[string]any{"normalizedCwd": "/work/import", "sessions": []any{map[string]any{"sessionId": "native-session-7", "cwd": "/work/import", "title": "Recovered native session", "preview": "continue the earlier task", "source": "rollout", "createdAtUnixMs": ms(), "updatedAtUnixMs": ms(), "availability": "SESSION_AVAILABILITY_RESUMABLE", "completeness": map[string]any{}}}, "page": map[string]any{}}
+		cwd := text(payload["cwd"], "")
+		if cwd == "/home/test/123" {
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_DIRECTORY_NOT_FOUND", "message": "directory does not exist: /home/test/123", "metadata": map[string]any{"path": cwd}}))
+			return
+		}
+		if cwd == "/work/forbidden" {
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_DIRECTORY_NOT_ACCESSIBLE", "message": "directory is not accessible: /work/forbidden", "metadata": map[string]any{"path": cwd}}))
+			return
+		}
+		result = map[string]any{"normalizedCwd": cwd, "sessions": sessionCandidates(cwd), "page": map[string]any{}}
 	case "createCodex":
 		created := codex("codex-created", text(payload["title"], "Created from browser"), text(payload["cwd"], "/work/new-project"), "CODEX_STATUS_IDLE", ms())
 		f.mu.Lock()
 		f.codexes["codex-created"] = created
 		f.heads["codex-created"] = 0
+		f.materialized["codex-created"] = false
 		f.mu.Unlock()
 		result = map[string]any{"codex": cloneMap(created), "directoryCreated": true, "deduplicated": false}
 	case "importSession":
@@ -235,9 +267,41 @@ func (f *fixture) handleRequest(connectionID int, p *peer, raw json.RawMessage) 
 		result = map[string]any{"codexId": id}
 	case "listHistory":
 		id := text(payload["codexId"], "")
+		historyCodexID = id
+		f.mu.Lock()
+		historyError := f.historyErrors[id]
+		materialized := f.materialized[id]
+		firstPrompt := f.firstPrompts[id]
+		handoff := f.historyHandoff[id]
+		terminalTurn := cloneMap(f.terminalTurns[id])
+		f.mu.Unlock()
+		if terminalTurn != nil && handoff.delay > 0 {
+			time.Sleep(handoff.delay)
+		}
+		if terminalTurn != nil && handoff.result == "error" {
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_INTERNAL_ERROR", "message": "fixture history handoff failed"}))
+			f.recordHistoryReply(id)
+			return
+		}
+		if historyError != "" {
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_INTERNAL_ERROR", "message": historyError}))
+			f.recordHistoryReply(id)
+			return
+		}
+		if id == "codex-created" && !materialized {
+			message := unmaterializedHistoryError("thread-codex-created")
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_INTERNAL_ERROR", "message": message}))
+			f.recordHistoryReply(id)
+			return
+		}
 		turns := []any{}
 		if id == "codex-alpha" {
 			turns = append(turns, historyTurn())
+		} else if id == "codex-created" {
+			turns = append(turns, materializedTurn(firstPrompt))
+		}
+		if terminalTurn != nil && handoff.result != "omit" {
+			turns = append(turns, terminalTurn)
 		}
 		historyIncomplete := id == "codex-alpha" || id == "codex-beta"
 		reason := "history page bounded"
@@ -246,9 +310,33 @@ func (f *fixture) handleRequest(connectionID int, p *peer, raw json.RawMessage) 
 		}
 		result = map[string]any{"history": map[string]any{"codexId": id, "turns": turns, "page": map[string]any{}, "historyComplete": !historyIncomplete, "completeness": completeness(historyIncomplete, reason)}}
 	case "startTurn":
+		id := text(payload["codexId"], "codex-alpha")
+		prompt := requestPrompt(payload)
+		if id == "codex-created" {
+			f.mu.Lock()
+			f.materialized[id] = true
+			f.firstPrompts[id] = prompt
+			f.mu.Unlock()
+			result = map[string]any{"turnId": "turn-materialized", "deduplicated": false}
+			_ = p.send(response(requestID, operation, result))
+			go f.emitMaterializedSequence(connectionID, id)
+			return
+		}
+		if strings.HasPrefix(prompt, "History handoff") {
+			result = map[string]any{"turnId": "turn-history-handoff", "deduplicated": false}
+			_ = p.send(response(requestID, operation, result))
+			go f.emitHistoryHandoffSequence(connectionID, id)
+			return
+		}
+		if strings.HasPrefix(prompt, "Process presentation") {
+			result = map[string]any{"turnId": "turn-process", "deduplicated": false}
+			_ = p.send(response(requestID, operation, result))
+			go f.emitProcessSequence(connectionID, id)
+			return
+		}
 		result = map[string]any{"turnId": "turn-live", "deduplicated": false}
 		_ = p.send(response(requestID, operation, result))
-		go f.emitLiveSequence(connectionID, text(payload["codexId"], "codex-alpha"), p)
+		go f.emitLiveSequence(connectionID, id, p)
 		return
 	case "interruptTurn":
 		result = map[string]any{"turnId": text(payload["turnId"], "turn-live"), "deduplicated": false}
@@ -274,6 +362,15 @@ func (f *fixture) handleRequest(connectionID int, p *peer, raw json.RawMessage) 
 		return
 	}
 	_ = p.send(response(requestID, operation, result))
+	if historyCodexID != "" {
+		f.recordHistoryReply(historyCodexID)
+	}
+}
+
+func (f *fixture) recordHistoryReply(id string) {
+	f.mu.Lock()
+	f.historyReplies[id]++
+	f.mu.Unlock()
 }
 
 func (f *fixture) handleWatch(connectionID int, p *peer, requestID string, payload map[string]any) {
@@ -349,6 +446,65 @@ func (f *fixture) emitLiveSequence(connectionID int, id string, p *peer) {
 	f.emit(connectionID, id, map[string]any{"warningRaised": map[string]any{"warning": map[string]any{"code": "WARNING_CODE_HISTORY_IMPORT_INCOMPLETE", "message": "Live output was truncated", "metadata": map[string]any{"source": "fixture"}}}}, nil)
 }
 
+func (f *fixture) emitMaterializedSequence(connectionID int, id string) {
+	time.Sleep(40 * time.Millisecond)
+	f.emit(connectionID, id, map[string]any{"turnUpdated": map[string]any{"turnId": "turn-materialized", "status": "TURN_STATUS_RUNNING", "startedAtUnixMs": ms()}}, nil)
+	time.Sleep(40 * time.Millisecond)
+	f.emit(connectionID, id, map[string]any{"turnUpdated": map[string]any{"turnId": "turn-materialized", "status": "TURN_STATUS_COMPLETED", "completedAtUnixMs": ms()}}, nil)
+}
+
+func (f *fixture) emitHistoryHandoffSequence(connectionID int, id string) {
+	turnID := "turn-history-handoff"
+	commandID := "handoff-command"
+	toolID := "handoff-tool"
+	f.emit(connectionID, id, map[string]any{"turnUpdated": map[string]any{"turnId": turnID, "status": "TURN_STATUS_RUNNING", "startedAtUnixMs": ms()}}, nil)
+	command := item(commandID, turnID, "ITEM_STATUS_RUNNING", "command", map[string]any{"argv": []any{"bash", "-lc", "printf handoff-output"}, "cwd": "/work/alpha", "output": ""})
+	f.emit(connectionID, id, map[string]any{"itemStarted": map[string]any{"item": command}}, nil)
+	f.emit(connectionID, id, map[string]any{"itemDelta": map[string]any{"turnId": turnID, "itemId": commandID, "chunkSeq": "1", "commandOutput": map[string]any{"stream": "OUTPUT_STREAM_STDOUT", "text": "live bash output\n"}}}, nil)
+	command = item(commandID, turnID, "ITEM_STATUS_COMPLETED", "command", map[string]any{"argv": []any{"bash", "-lc", "printf handoff-output"}, "cwd": "/work/alpha", "output": "live bash output\n", "exitCode": 0, "hasExitCode": true})
+	f.emit(connectionID, id, map[string]any{"itemCompleted": map[string]any{"item": command}}, nil)
+	tool := item(toolID, turnID, "ITEM_STATUS_RUNNING", "tool", map[string]any{"toolName": "inspect_workspace", "summary": "Inspect project files", "resultSummary": "tool result from live stream"})
+	f.emit(connectionID, id, map[string]any{"itemStarted": map[string]any{"item": tool}}, nil)
+	time.Sleep(200 * time.Millisecond)
+	tool = item(toolID, turnID, "ITEM_STATUS_COMPLETED", "tool", map[string]any{"toolName": "inspect_workspace", "summary": "Inspect project files", "resultSummary": "tool result from live stream"})
+	f.emit(connectionID, id, map[string]any{"itemCompleted": map[string]any{"item": tool}}, nil)
+	// Keep the live tool/result observable before the terminal/history handoff;
+	// the browser test opens both disclosures during this window.
+	time.Sleep(800 * time.Millisecond)
+	thinHistoryTurn := map[string]any{
+		"turnId": turnID, "status": "TURN_STATUS_COMPLETED", "startedAtUnixMs": msOffset(-300), "completedAtUnixMs": ms(),
+		"items":        []any{item("handoff-final-agent", turnID, "ITEM_STATUS_COMPLETED", "agentMessage", map[string]any{"text": "Final agent message from thin history"})},
+		"completeness": map[string]any{}, "provenance": "PROVENANCE_KIND_LIVE_WIRE",
+	}
+	f.mu.Lock()
+	f.terminalTurns[id] = cloneMap(thinHistoryTurn)
+	f.mu.Unlock()
+	f.emit(connectionID, id, map[string]any{"turnUpdated": map[string]any{"turnId": turnID, "status": "TURN_STATUS_COMPLETED", "completedAtUnixMs": thinHistoryTurn["completedAtUnixMs"]}}, nil)
+}
+
+func (f *fixture) emitProcessSequence(connectionID int, id string) {
+	turnID := "turn-process"
+	f.emit(connectionID, id, map[string]any{"turnUpdated": map[string]any{"turnId": turnID, "status": "TURN_STATUS_RUNNING", "startedAtUnixMs": ms()}}, nil)
+	steps := []map[string]any{
+		item("process-command-1", turnID, "ITEM_STATUS_COMPLETED", "command", map[string]any{"argv": []any{"bash", "-lc", "echo process-1"}, "cwd": "/work/alpha", "output": "process output 1\n", "exitCode": 0, "hasExitCode": true}),
+		item("process-tool-2", turnID, "ITEM_STATUS_COMPLETED", "tool", map[string]any{"toolName": "process_tool_2", "summary": "Completed tool step 2", "resultSummary": "tool result 2"}),
+		item("process-command-3", turnID, "ITEM_STATUS_COMPLETED", "command", map[string]any{"argv": []any{"bash", "-lc", "echo process-3"}, "cwd": "/work/alpha", "output": "process output 3\n", "exitCode": 0, "hasExitCode": true}),
+		item("process-tool-4", turnID, "ITEM_STATUS_COMPLETED", "tool", map[string]any{"toolName": "process_tool_4", "summary": "Completed tool step 4", "resultSummary": "tool result 4"}),
+		item("process-command-5", turnID, "ITEM_STATUS_COMPLETED", "command", map[string]any{"argv": []any{"bash", "-lc", "echo process-5"}, "cwd": "/work/alpha", "output": "process output 5\n", "exitCode": 0, "hasExitCode": true}),
+	}
+	for _, step := range steps {
+		f.emit(connectionID, id, map[string]any{"itemCompleted": map[string]any{"item": step}}, nil)
+	}
+	running := item("process-running-command", turnID, "ITEM_STATUS_RUNNING", "command", map[string]any{"argv": []any{"bash", "-lc", "echo still-running"}, "cwd": "/work/alpha", "output": "running output remains visible\n"})
+	f.emit(connectionID, id, map[string]any{"itemStarted": map[string]any{"item": running}}, nil)
+	failed := item("process-failed-tool", turnID, "ITEM_STATUS_FAILED", "tool", map[string]any{"toolName": "failed_process_tool", "summary": "Failed tool must remain expanded", "resultSummary": "failed tool diagnostic"})
+	f.emit(connectionID, id, map[string]any{"itemCompleted": map[string]any{"item": failed}}, nil)
+	files := item("process-files", turnID, "ITEM_STATUS_COMPLETED", "fileChange", map[string]any{"changes": []any{map[string]any{"path": "src/process-demo.js", "kind": "FILE_CHANGE_KIND_MODIFIED"}}, "unifiedDiff": "@@ process demo @@\n-old process\n+new process"})
+	f.emit(connectionID, id, map[string]any{"itemCompleted": map[string]any{"item": files}}, nil)
+	final := item("process-final-agent", turnID, "ITEM_STATUS_COMPLETED", "agentMessage", map[string]any{"text": "## Final process answer\n\n- **Done** with [details](https://example.com/process)"})
+	f.emit(connectionID, id, map[string]any{"itemCompleted": map[string]any{"item": final}}, nil)
+}
+
 func (f *fixture) emit(connectionID int, id string, body map[string]any, complete map[string]any) {
 	f.mu.Lock()
 	event := f.appendEventLocked(id, body, complete)
@@ -377,7 +533,7 @@ func (f *fixture) appendEventLocked(id string, body map[string]any, complete map
 func (f *fixture) adminState(w http.ResponseWriter, _ *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	writeJSON(w, map[string]any{"hostRunId": fmt.Sprintf("web-fake-run-%d", f.hostRun), "connectionsOpened": f.connection, "activeConnections": len(f.peers), "requests": f.requests, "watchLog": f.watchLog, "clientHello": f.clientHello, "pongs": f.pongs})
+	writeJSON(w, map[string]any{"hostRunId": fmt.Sprintf("web-fake-run-%d", f.hostRun), "connectionsOpened": f.connection, "activeConnections": len(f.peers), "requests": f.requests, "watchLog": f.watchLog, "clientHello": f.clientHello, "pongs": f.pongs, "historyReplies": f.historyReplies})
 }
 
 func (f *fixture) adminDisconnect(w http.ResponseWriter, _ *http.Request) {
@@ -432,6 +588,69 @@ func (f *fixture) adminEmitOffline(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, event)
 }
 
+func (f *fixture) adminHistoryError(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("codexId")
+	message := r.URL.Query().Get("message")
+	f.mu.Lock()
+	if message == "" {
+		delete(f.historyErrors, id)
+	} else {
+		f.historyErrors[id] = message
+	}
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (f *fixture) adminHistoryHandoff(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("codexId")
+	if id == "" {
+		id = "codex-alpha"
+	}
+	delayMS, err := strconv.Atoi(r.URL.Query().Get("delayMs"))
+	if err != nil || delayMS < 0 {
+		delayMS = 900
+	}
+	result := r.URL.Query().Get("result")
+	if result != "include" && result != "omit" && result != "error" {
+		result = "include"
+	}
+	f.mu.Lock()
+	f.historyHandoff[id] = historyHandoff{delay: time.Duration(delayMS) * time.Millisecond, result: result}
+	delete(f.terminalTurns, id)
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (f *fixture) adminEmitWarningNoise(w http.ResponseWriter, _ *http.Request) {
+	warnings := []map[string]any{
+		{"code": "WARNING_CODE_UNSPECIFIED", "message": `unmapped app-server event mcpServer/startupStatus/updated: {"server":"demo","status":"ready"}`, "metadata": map[string]any{"source": "app-server"}},
+		{"code": "WARNING_CODE_UNSPECIFIED", "message": `unmapped app-server event thread/goal/cleared: {"threadId":"thread-codex-alpha"}`, "metadata": map[string]any{"source": "app-server"}},
+		{"code": "WARNING_CODE_UNSPECIFIED", "message": `unmapped app-server event item/custom/updated: {"itemId":"custom-1"}`, "metadata": map[string]any{"source": "app-server"}},
+		{"code": "WARNING_CODE_RUNTIME_RESTARTED", "message": "Runtime restarted while processing the turn", "metadata": map[string]any{"source": "host"}},
+	}
+	for _, warning := range warnings {
+		for range 2 {
+			f.broadcast("codex-alpha", map[string]any{"warningRaised": map[string]any{"warning": warning}}, nil)
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (f *fixture) broadcast(id string, body map[string]any, complete map[string]any) {
+	f.mu.Lock()
+	event := f.appendEventLocked(id, body, complete)
+	peers := make([]*peer, 0)
+	for connectionID, peer := range f.peers {
+		if f.watches[connectionID][id] {
+			peers = append(peers, peer)
+		}
+	}
+	f.mu.Unlock()
+	for _, peer := range peers {
+		_ = peer.send(map[string]any{"event": event})
+	}
+}
+
 func (f *fixture) closePeers(restart bool) {
 	f.mu.Lock()
 	peers := make([]*peer, 0, len(f.peers))
@@ -455,6 +674,70 @@ func historyTurn() map[string]any {
 		item("files-1", "turn-history", "ITEM_STATUS_COMPLETED", "fileChange", map[string]any{"changes": []any{map[string]any{"path": "web/src/App.jsx", "kind": "FILE_CHANGE_KIND_MODIFIED"}}, "unifiedDiff": "@@ -1 +1 @@\n-old\n+new"}),
 	}
 	return map[string]any{"turnId": "turn-history", "status": "TURN_STATUS_COMPLETED", "startedAtUnixMs": msOffset(-2000), "completedAtUnixMs": msOffset(-1000), "items": items, "completeness": map[string]any{"truncated": true, "originalSizeBytes": "16384", "reason": "turn history clipped"}, "provenance": "PROVENANCE_KIND_IMPORTED_HISTORY"}
+}
+
+func materializedTurn(prompt string) map[string]any {
+	if prompt == "" {
+		prompt = "First materializing message"
+	}
+	return map[string]any{
+		"turnId": "turn-materialized", "status": "TURN_STATUS_COMPLETED",
+		"startedAtUnixMs": msOffset(-100), "completedAtUnixMs": ms(),
+		"items": []any{
+			item("materialized-user", "turn-materialized", "ITEM_STATUS_COMPLETED", "userMessage", map[string]any{"input": []any{map[string]any{"text": map[string]any{"text": prompt}}}}),
+			item("materialized-agent", "turn-materialized", "ITEM_STATUS_COMPLETED", "agentMessage", map[string]any{"text": "The new thread is now materialized."}),
+		},
+		"completeness": map[string]any{}, "provenance": "PROVENANCE_KIND_LIVE_WIRE",
+	}
+}
+
+func directoryListing(parent string) ([]any, string, string) {
+	switch parent {
+	case "/", "/work":
+		return []any{
+			map[string]any{"name": "alpha", "path": "/work/alpha"},
+			map[string]any{"name": "projects", "path": "/work/projects"},
+		}, "", ""
+	case "/work/projects":
+		return []any{
+			map[string]any{"name": "demo", "path": "/work/projects/demo"},
+			map[string]any{"name": "empty", "path": "/work/projects/empty"},
+			map[string]any{"name": "import", "path": "/work/projects/import"},
+			map[string]any{"name": "managed", "path": "/work/projects/managed"},
+		}, "", ""
+	case "/work/projects/demo":
+		return []any{map[string]any{"name": "src", "path": "/work/projects/demo/src"}}, "", ""
+	case "/work/projects/demo/src", "/work/projects/empty", "/work/projects/import", "/work/projects/managed", "/work/alpha", "/work/import":
+		return []any{}, "", ""
+	case "/home/test/123":
+		return nil, "ERROR_CODE_DIRECTORY_NOT_FOUND", "directory does not exist: /home/test/123"
+	case "/work/forbidden":
+		return nil, "ERROR_CODE_DIRECTORY_NOT_ACCESSIBLE", "directory is not accessible: /work/forbidden"
+	default:
+		return nil, "ERROR_CODE_DIRECTORY_NOT_FOUND", "directory not found: " + parent
+	}
+}
+
+func sessionCandidates(cwd string) []any {
+	switch cwd {
+	case "/work/projects/import", "/work/import":
+		return []any{sessionCandidate("native-session-7", cwd, "Recovered native session", "SESSION_AVAILABILITY_RESUMABLE", "")}
+	case "/work/projects/managed":
+		return []any{sessionCandidate("managed-session-4", cwd, "Already managed session", "SESSION_AVAILABILITY_ALREADY_MANAGED", "codex-beta")}
+	default:
+		return []any{}
+	}
+}
+
+func sessionCandidate(id, cwd, title, availability, managedCodexID string) map[string]any {
+	candidate := map[string]any{
+		"sessionId": id, "cwd": cwd, "title": title, "preview": "continue the earlier task", "source": "rollout",
+		"createdAtUnixMs": ms(), "updatedAtUnixMs": ms(), "availability": availability, "completeness": map[string]any{},
+	}
+	if managedCodexID != "" {
+		candidate["managedCodexId"] = managedCodexID
+	}
+	return candidate
 }
 
 func approvalState(status string) map[string]any {
@@ -516,6 +799,22 @@ func text(value any, fallback string) string {
 	return fallback
 }
 func uint64Value(value any) uint64 { var n uint64; fmt.Sscan(fmt.Sprint(value), &n); return n }
+
+func requestPrompt(payload map[string]any) string {
+	inputs, _ := payload["input"].([]any)
+	for _, rawPart := range inputs {
+		part, _ := rawPart.(map[string]any)
+		textPart, _ := part["text"].(map[string]any)
+		if prompt := text(textPart["text"], ""); prompt != "" {
+			return prompt
+		}
+	}
+	return ""
+}
+
+func unmaterializedHistoryError(threadID string) string {
+	return "app-server RPC error -32600: thread " + threadID + " is not materialized yet; includeTurns is unavailable before first user message"
+}
 
 func containsToken(values []string, want string) bool {
 	for _, value := range values {

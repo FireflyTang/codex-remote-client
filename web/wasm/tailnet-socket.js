@@ -62,6 +62,7 @@ export async function createTailnetClient({
   storage = globalThis.localStorage,
   onTailnetState,
   onLoginURL,
+  onDiagnostic = (message) => console.info(`[Codex Remote] ${message}`),
 } = {}) {
   const factory = await loadCodexRemoteTailnet({ wasmURL });
   const prefix = "codexRemote.tailnet.";
@@ -144,6 +145,7 @@ export async function createTailnetClient({
       loginURL = url; onLoginURL?.(url); publish();
     },
     notifyPanicRecover(error) { client.failSocket(new Error(error)); },
+    notifyDiagnostic(message) { onDiagnostic?.(message); },
     notifySocketState(next, detail) {
       if (!socket) return;
       if (next === "open" && socket.readyState === CONNECTING) { socket.readyState = OPEN; socket.emit("open"); }

@@ -1,0 +1,58 @@
+package controlclient
+
+import (
+	"net/http"
+	"os"
+	"testing"
+
+	"tailscale.com/health"
+	"tailscale.com/net/netmon"
+	"tailscale.com/net/netutil"
+	"tailscale.com/net/tsdial"
+	"tailscale.com/types/key"
+	"tailscale.com/util/eventbus"
+)
+
+func TestCodexRemoteControlTransportIgnoresStandardProxy(t *testing.T) {
+	if os.Getenv("CODEX_REMOTE_CONTROL_PROXY_HELPER") != "1" {
+		t.Skip("run by the codex-remote native direct-connect build check")
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://control.example.test/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := http.ProxyFromEnvironment(req)
+	if err != nil || proxy == nil {
+		t.Fatalf("standard ProxyFromEnvironment = %v, %v; proxy environment is not active", proxy, err)
+	}
+	if transport := netutil.NewDefaultTransport(); transport.Proxy != nil {
+		got, err := transport.Proxy(req)
+		t.Fatalf("Tailscale default transport retained proxy function: result=%v err=%v", got, err)
+	}
+
+	bus := eventbus.New()
+	dialer := new(tsdial.Dialer)
+	dialer.SetNetMon(netmon.NewStatic())
+	dialer.SetBus(bus)
+	direct, err := NewDirect(Options{
+		ServerURL: "https://control.example.test",
+		GetMachinePrivateKey: func() (key.MachinePrivate, error) {
+			return key.NewMachine(), nil
+		},
+		Dialer:        dialer,
+		HealthTracker: health.NewTracker(bus),
+		Bus:           bus,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer direct.Close()
+	transport, ok := direct.httpc.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("control transport = %T; want *http.Transport", direct.httpc.Transport)
+	}
+	if transport.Proxy != nil {
+		got, err := transport.Proxy(req)
+		t.Fatalf("control transport retained proxy function: result=%v err=%v", got, err)
+	}
+}

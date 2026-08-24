@@ -1,0 +1,8 @@
+{
+  "module": "github.com/FireflyTang/codex-remote-protocol",
+  "releaseVersion": "v1.0.0",
+  "sourceCommit": "b4f2e6c49961bf956f4a3887483965a3edc731db",
+  "descriptorSha256": "d2d155ba9e14d62a924c3c407f6c10be9e1eccaff5b5e1e4ddcdff264df7eee2",
+  "wireVersion": "1.0",
+  "websocketSubprotocol": "codex-remote.v1.protojson"
+}

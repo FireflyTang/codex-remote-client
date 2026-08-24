@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { decodeFrame, encodeFrame } from "./frame.js";
+import { protocolSchema } from "./schema.generated.js";
 
 describe("canonical ProtoJSON frames", () => {
   it("encodes the client hello with canonical field names", () => {
@@ -75,5 +76,44 @@ describe("canonical ProtoJSON frames", () => {
     expect(() => decodeFrame(JSON.stringify({ event: {
       codexId: 42, eventSeq: "1", occurredAtUnixMs: "1", warningRaised: { warning: { message: "bad id" } },
     } }))).toThrow(/must be a string/);
+  });
+
+  it("exposes locked generated metadata and descriptor-added reachable fields", () => {
+    expect(protocolSchema.metadata).toEqual({
+      module: "github.com/FireflyTang/codex-remote-protocol",
+      releaseVersion: "v1.0.0",
+      sourceCommit: "b4f2e6c49961bf956f4a3887483965a3edc731db",
+      descriptorSha256: "d2d155ba9e14d62a924c3c407f6c10be9e1eccaff5b5e1e4ddcdff264df7eee2",
+      wireVersion: "1.0",
+      websocketSubprotocol: "codex-remote.v1.protojson",
+    });
+    expect(protocolSchema.messages["codex.remote.v1.TurnOptions"].fields.reasoningEffort).toMatchObject({
+      protoName: "reasoning_effort", type: { kind: "scalar", scalar: "string" },
+    });
+    expect(protocolSchema.messages["codex.remote.v1.UserInputRequestState"].fields.resolvedAnswers.repeated).toBe(true);
+  });
+
+  it("validates request fields recursively from the generated descriptor", () => {
+    const request = { request: {
+      requestId: "r", sentAtUnixMs: "1",
+      startTurn: { codexId: "c", input: [{ text: { text: "hello" } }], options: { model: "gpt-5", reasoningEffort: "high" } },
+    } };
+    expect(JSON.parse(encodeFrame(request))).toEqual(request);
+    expect(() => encodeFrame({ request: {
+      requestId: "r", sentAtUnixMs: "1",
+      startTurn: { codexId: "c", options: { reasoning_effort: "high" } },
+    } })).toThrow(/lowerCamelCase/);
+    expect(() => encodeFrame({ request: {
+      requestId: "r", sentAtUnixMs: "1",
+      startTurn: { codexId: "c", options: { invented: true } },
+    } })).toThrow(/unknown field/);
+  });
+
+  it("enforces quoted 64-bit bounds and 32-bit JSON integer bounds on decode and encode", () => {
+    expect(decodeFrame(JSON.stringify({ ping: { nonce: "18446744073709551615", sentAtUnixMs: "-9223372036854775808" } })).ping.nonce).toBe("18446744073709551615");
+    expect(() => decodeFrame(JSON.stringify({ ping: { nonce: "18446744073709551616" } }))).toThrow(/uint64 range/);
+    expect(() => encodeFrame({ ping: { sentAtUnixMs: "-9223372036854775809" } })).toThrow(/int64 range/);
+    expect(() => encodeFrame({ clientHello: { protocolVersion: { major: 0x100000000 } } })).toThrow(/uint32/);
+    expect(() => encodeFrame({ clientHello: { protocolVersion: { major: 1.5 } } })).toThrow(/uint32/);
   });
 });

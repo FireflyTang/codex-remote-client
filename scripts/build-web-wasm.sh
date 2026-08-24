@@ -17,7 +17,7 @@ fi
 
 mkdir -p "${repo_dir}/web/public"
 cp "${wasm_exec}" "${repo_dir}/web/public/wasm_exec.js"
-GOOS=js GOARCH=wasm "${go_bin}" build -trimpath \
-  -o "${repo_dir}/web/public/codex-remote-tailnet.wasm" \
+GO_BIN="${go_bin}" "${repo_dir}/scripts/tailscale-wasm-patch.sh" build \
+  "${repo_dir}/web/public/codex-remote-tailnet.wasm" \
   "${repo_dir}/cmd/codex-remote-web-wasm"
 echo "Built web/public/codex-remote-tailnet.wasm"

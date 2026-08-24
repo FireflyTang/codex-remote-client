@@ -11,7 +11,10 @@ const serverHello = {
 };
 
 class HostSocket {
-  constructor(watchLog, delayWatch = false) { this.readyState = 1; this.listeners = {}; this.watchLog = watchLog; this.delayWatch = delayWatch; }
+  constructor(watchLog, delayWatch = false, historyReplies = []) {
+    this.readyState = 1; this.listeners = {}; this.watchLog = watchLog; this.delayWatch = delayWatch;
+    this.historyReplies = [...historyReplies];
+  }
   addEventListener(name, listener) { (this.listeners[name] ||= new Set()).add(listener); }
   removeEventListener(name, listener) { this.listeners[name]?.delete(listener); }
   emit(name, value = {}) { for (const listener of [...(this.listeners[name] || [])]) listener(value); }
@@ -24,7 +27,14 @@ class HostSocket {
     let result;
     if (operation === "getHost") result = { host: { hostId: "host", status: "HOST_STATUS_READY", runtime: { status: "RUNTIME_STATUS_READY" } }, capabilities: {} };
     else if (operation === "listCodexes") result = { codexes: [{ codexId: "c", status: "CODEX_STATUS_RUNNING" }], page: {} };
-    else if (operation === "listHistory") result = { history: { codexId: "c", turns: [], page: {}, historyComplete: true } };
+    else if (operation === "listHistory") {
+      const reply = this.historyReplies.shift();
+      if (reply?.error) {
+        this.emit("message", { data: JSON.stringify({ response: { requestId: request.requestId, respondedAtUnixMs: "1", error: reply.error } }) });
+        return;
+      }
+      result = reply || { history: { codexId: "c", turns: [], page: {}, historyComplete: true } };
+    }
     else if (operation === "watchCodex") {
       this.watchLog.push(request.watchCodex);
       result = request.watchCodex.afterHostRunId
@@ -87,6 +97,48 @@ describe("controller reconnect", () => {
     expect(controller.getState().viewsByCodex.c.title).toBeUndefined();
     expect(controller.getState().viewsByCodex.c.codex.title).toBe("after reset");
     expect(controller.getState().viewsByCodex.c.headEventSeq).toBe("8");
+    controller.dispose();
+  });
+
+  it("treats the exact unmaterialized includeTurns error as empty history, then replaces it on refresh", async () => {
+    const unmaterialized = {
+      code: "ERROR_CODE_INVALID_REQUEST",
+      message: "APP-SERVER RPC ERROR -32600: THREAD c IS NOT MATERIALIZED YET; INCLUDETURNS IS UNAVAILABLE BEFORE FIRST USER MESSAGE",
+    };
+    const materializedHistory = {
+      history: {
+        codexId: "c", historyComplete: true, page: {},
+        turns: [{ turnId: "turn-1", status: "TURN_STATUS_COMPLETED", items: [] }],
+      },
+    };
+    const socket = new HostSocket([], false, [{ error: unmaterialized }, materializedHistory]);
+    const controller = createCodexRemoteController({ storage: null, socketFactory: () => socket });
+
+    await controller.connect({ url: "ws://127.0.0.1/connect" });
+    expect(controller.getState().historyByCodex.c).toEqual({
+      codexId: "c", turns: [], historyComplete: true, loading: false, error: null, nextPageToken: "",
+    });
+    expect(controller.getState().rpcErrors).toEqual([]);
+
+    await expect(controller.refreshHistory("c")).resolves.toEqual(materializedHistory.history);
+    expect(controller.getState().historyByCodex.c.turns).toEqual(materializedHistory.history.turns);
+    expect(controller.getState().historyByCodex.c.error).toBeNull();
+    controller.dispose();
+  });
+
+  it("still records, displays, and throws a similar but different ListHistory error", async () => {
+    const initialHistory = { history: { codexId: "c", turns: [], page: {}, historyComplete: true } };
+    const differentError = {
+      code: "ERROR_CODE_INVALID_REQUEST",
+      message: "thread c is not materialized yet; includeTurns failed for another reason",
+    };
+    const socket = new HostSocket([], false, [initialHistory, { error: differentError }]);
+    const controller = createCodexRemoteController({ storage: null, socketFactory: () => socket });
+    await controller.connect({ url: "ws://127.0.0.1/connect" });
+
+    await expect(controller.refreshHistory("c")).rejects.toThrow(differentError.message);
+    expect(controller.getState().historyByCodex.c.error).toBe(differentError.message);
+    expect(controller.getState().rpcErrors).toMatchObject([{ operation: "listHistory", message: differentError.message }]);
     controller.dispose();
   });
 });

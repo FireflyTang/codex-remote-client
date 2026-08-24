@@ -1,0 +1,14 @@
+diff --git a/net/netutil/netutil.go b/net/netutil/netutil.go
+--- a/net/netutil/netutil.go
++++ b/net/netutil/netutil.go
+@@ -16,0 +17,3 @@
++// CodexRemoteDirectTransport marks the repository-scoped direct-connect patch.
++const CodexRemoteDirectTransport = true
++
+@@ -28 +31,3 @@
+-		return tr.Clone()
++		direct := tr.Clone()
++		direct.Proxy = nil
++		return direct
+@@ -32 +36,0 @@
+-		Proxy: http.ProxyFromEnvironment,

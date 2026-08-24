@@ -1,0 +1,51 @@
+.conversation-turn { display:flex; flex-direction:column; gap:11px; }
+.conversation-turn-items { display:flex; flex-direction:column; gap:11px; }
+.conversation-message-item { display:flex; flex-direction:column; }
+.conversation-message-item .agent-message { max-width:min(100%,720px); }
+.activity-card { width:min(430px,100%); overflow:hidden; border:1px solid #dedad2; border-radius:12px; background:#fff; box-shadow:0 1px 3px #2a25180a; }
+.activity-card-header { min-height:43px; display:flex; align-items:center; gap:8px; padding:9px 12px; color:#6f6a62; border-bottom:1px solid #ebe7df; font-size:12px; }
+.activity-card-header strong { color:#393631; font-size:13px; }
+.activity-card-header > span { color:#77736b; font-size:11px; font-variant-numeric:tabular-nums; }
+.activity-card-header > svg { color:#8b867d; flex:none; }
+.activity-completed .activity-card-header > svg { color:#38955b; }
+.activity-failed .activity-card-header > svg { color:#c04b3d; }
+.activity-stop { margin-left:auto; min-height:28px; display:flex; align-items:center; gap:5px; padding:0 9px; border:0; border-radius:7px; color:#a33c31; background:#fff0ed; font-size:11px; font-weight:700; }
+.activity-rows { display:flex; flex-direction:column; padding:5px 0; }
+.activity-item { min-width:0; }
+.activity-row { position:relative; min-width:0; }
+.activity-item + .activity-item { border-top:1px solid #f0ede7; }
+.activity-row-button { width:100%; min-height:38px; padding:7px 11px; display:grid; grid-template-columns:20px minmax(0,1fr) auto 16px; align-items:center; gap:7px; border:0; background:transparent; color:#45413b; text-align:left; }
+.activity-row-button:hover { background:#faf8f4; }
+.activity-row-button strong { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font:600 12px/1.35 ui-monospace,SFMono-Regular,Consolas,monospace; }
+.activity-node { width:18px; min-width:18px; display:grid; place-items:center; color:#8b867d; }
+.activity-meta { color:#77736b; font-size:11px; white-space:nowrap; }
+.activity-detail { padding:0 12px 11px 38px; color:#514c45; font-size:12px; }
+.activity-detail p { margin:4px 0 8px; }
+.activity-detail pre { max-height:280px; margin:4px 0 0; overflow:auto; padding:9px 10px; border-radius:7px; background:#272622; color:#ece9e1; white-space:pre-wrap; overflow-wrap:anywhere; font:11px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; }
+.activity-muted { margin:2px 0 7px; color:#77736b; font-size:11px; }
+.activity-failed .activity-node,.activity-failed .activity-meta { color:#bd4a3e; }
+.narration-activity { display:grid; grid-template-columns:20px minmax(0,1fr); gap:7px; padding:11px 12px; background:#fcfaf6; }
+.narration-activity strong { color:#4c4740; font-size:12px; }
+.narration-copy { margin-top:5px; color:#48433c; font-size:12px; }
+.narration-copy p { margin:.35em 0; }
+.plan-activity { display:grid; grid-template-columns:20px minmax(0,1fr); gap:7px; padding:10px 12px; }
+.plan-activity-copy > strong { font-size:12px; }
+.plan-activity ol { list-style:none; display:flex; flex-direction:column; gap:5px; margin:7px 0 0; padding:0; }
+.plan-activity li { display:grid; grid-template-columns:17px minmax(0,1fr); align-items:start; gap:6px; color:#645f57; font-size:11px; line-height:1.45; }
+.plan-activity li[data-status="completed"] svg { color:#38955b; }
+.plan-activity li[data-status="failed"] svg { color:#bd4a3e; }
+.file-activity { padding:9px 11px 10px; }
+.file-activity-title { display:grid; grid-template-columns:20px minmax(0,1fr) auto; align-items:center; gap:7px; min-height:24px; }
+.file-activity-title strong { font-size:12px; }
+.file-activity > ul { list-style:none; display:flex; flex-direction:column; gap:4px; margin:6px 0 0 27px; padding:0; color:#5d5850; font:11px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace; }
+.file-activity .diff-disclosure { margin:8px 0 0 27px; border:1px solid #ece8e0; border-radius:8px; overflow:hidden; }
+.file-activity .diff-disclosure .activity-detail { padding-left:10px; }
+.activity-fold { width:100%; min-height:32px; display:flex; align-items:center; justify-content:center; gap:5px; border:0; border-top:1px solid #f0ede7; border-bottom:1px solid #f0ede7; background:#faf9f6; color:#77736b; font-size:11px; }
+.activity-fold:hover { color:#4f4a43; background:#f5f2ec; }
+.activity-spin { animation:activity-spin 1s linear infinite; }
+@keyframes activity-spin { to { transform:rotate(360deg); } }
+@media (max-width:560px) {
+  .activity-card { width:100%; }
+  .activity-detail { padding-left:12px; }
+  .activity-card-header { padding-inline:10px; }
+}

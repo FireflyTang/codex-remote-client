@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	remotev1 "github.com/FireflyTang/codex-remote-client/protocol/gen/go/codex/remote/v1"
+	remotev1 "github.com/FireflyTang/codex-remote-protocol/gen/go/codex/remote/v1"
 )
 
 func (c *Client) GetHost(ctx context.Context, id string, in *remotev1.GetHostRequest) (*remotev1.GetHostResponse, error) {

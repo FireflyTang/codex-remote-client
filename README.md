@@ -7,10 +7,13 @@ demo with an embedded Tailscale userspace node.
 ## Web demo
 
 The Web client provides a graphical workspace for normal use: connect to one
-Host, switch between multiple Codex sessions, create or import a session,
-start and stop turns, follow structured output, and answer approval or user
-input requests. Host turns continue when the browser disconnects; reconnecting
-restores watched state when the browser is able to run again.
+Host, open a project, switch between multiple Codex sessions, start and stop
+turns, follow structured output, and answer approval or user-input requests.
+Opening a project is one guided flow: choose its Host-side directory, then
+create a blank Codex, import a discovered native Session, or open the Codex
+that already manages that Session. Host turns continue when the browser
+disconnects; reconnecting restores watched state when the browser is able to
+run again.
 
 Start the development server:
 
@@ -53,6 +56,12 @@ See [the Web usage guide](docs/web_usage.md) and
 mode is available for local development; normal use always goes through the
 embedded Tailnet transport.
 
+The right panel separates **Project files** from **Task context**. Task context
+shows the current directory, state, pending work, turn file changes, warnings,
+and identifiers. Project files is currently an explicit capability placeholder:
+the Host protocol does not yet provide arbitrary file-list or file-read RPCs,
+and Codex Remote does not create a separate client-side sandbox.
+
 ## Linux reference client
 
 The Linux client provides a human-friendly interactive shell and one-shot
@@ -62,7 +71,9 @@ commands for all Codex Remote v1 Host RPCs.
 
 The client embeds a Tailscale `tsnet` node and connects to the Host's plain
 WebSocket endpoint inside the user's tailnet. It does not require a system
-`tailscaled` process.
+`tailscaled` process. The supported Linux binary connects directly to the
+Tailscale control plane and DERP, ignoring `HTTP_PROXY`, `HTTPS_PROXY`, and
+`ALL_PROXY` without changing the process environment or system proxy settings.
 
 On first use, the client prints a Tailscale login URL. Its node identity is
 persisted under `$XDG_STATE_HOME/codex-remote-client` or
@@ -125,10 +136,17 @@ make check
 make build
 ```
 
-`make check` lints and compiles the Protobuf schema, regenerates Go bindings,
-and runs the Go test suite. A loopback-only `--direct-url` mode exists for
-local development and black-box tests; normal use goes through embedded
-`tsnet`.
+The protocol authority is
+[`FireflyTang/codex-remote-protocol`](https://github.com/FireflyTang/codex-remote-protocol).
+This client is pinned to its `v1.0.0` release and imports the generated Go
+module directly; it does not keep a local `.proto` or generated Go copy.
+`make check` verifies the pinned release and its committed, descriptor-derived
+Web schema before running the Go test suite. See
+[Protocol dependency](docs/protocol_dependency.md) for the exact pin and
+upgrade procedure.
+
+A loopback-only `--direct-url` mode exists for local development and black-box
+tests; normal use goes through embedded `tsnet`.
 
 ## Current scope
 
@@ -138,6 +156,6 @@ real Codex Remote Host over a real Tailnet is still a follow-up integration
 step.
 
 The current Host protocol does not provide session rename, session deletion,
-or arbitrary workspace file browsing. The Web UI therefore does not expose
-those actions yet; it can display file changes and diffs already carried by
-turn events.
+or arbitrary project file-list/read operations. The Web UI therefore does not
+expose those actions yet; it can display file changes and diffs already carried
+by turn events.

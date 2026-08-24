@@ -17,6 +17,10 @@ socket adapter exists only behind an explicit loopback development switch.
 The inner WebSocket is plain `ws`; Tailscale already encrypts and authenticates
 the path for this personal demo.
 
+Host traffic carried by WASM `UserDial` does not use system proxy variables.
+Public control-plane requests and DERP WebSockets are still browser requests
+and follow browser/OS proxy policy; JavaScript cannot force them to bypass it.
+
 ## Build and run
 
 ```bash

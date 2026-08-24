@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { PendingRequests, performRequestAction } from "./Requests.jsx";
 import { Timeline } from "./Timeline.jsx";
-import { CompletenessNotice } from "./ContextPanel.jsx";
+import ContextPanel, { CompletenessNotice, ProjectFilesPlaceholder } from "./ContextPanel.jsx";
 import App, { TailnetStatus } from "../App.jsx";
 
 describe("Codex timeline", () => {
@@ -56,9 +56,10 @@ describe("Codex timeline", () => {
     const html = renderToStaticMarkup(<App controller={controller} />);
     expect(html).toContain("Codex Remote");
     expect(html).toContain("Project A");
-    expect(html).toContain("新建 Codex");
+    expect(html).toContain("打开项目");
+    expect(html).not.toContain("导入 Session");
     expect(html).toContain("描述你希望 Codex 完成的任务");
-    expect(html).toContain("当前任务");
+    expect(html).toContain("任务上下文");
   });
 
   it("shows an explicit Tailnet login action while Host connection waits", () => {
@@ -73,6 +74,30 @@ describe("Codex timeline", () => {
     expect(html).toContain("内容不完整");
     expect(html).toContain("输出已截断");
     expect(html).toContain("live output clipped");
+  });
+
+  it("hides only known unmapped-event noise and deduplicates visible warnings", () => {
+    const html = renderToStaticMarkup(<ContextPanel view={{ codex: {
+      codexId: "c", cwd: "/src/c", status: "CODEX_STATUS_IDLE",
+      warnings: [
+        { code: "WARNING_CODE_UNSPECIFIED", message: "unmapped app-server event mcpServer/startupStatus/updated: starting" },
+        { code: "WARNING_CODE_UNSPECIFIED", message: "UNMAPPED APP-SERVER EVENT THREAD/GOAL/CLEARED: done" },
+        { code: "WARNING_CODE_UNSPECIFIED", message: "unmapped app-server event thread/name/updated: visible-unmapped" },
+        { code: "WARNING_CODE_RUNTIME_RESTARTED", message: "runtime-restarted-visible" },
+        { code: "WARNING_CODE_RUNTIME_RESTARTED", message: "runtime-restarted-visible" },
+      ],
+    } }} />);
+    expect(html).not.toContain("startupStatus/updated");
+    expect(html).not.toContain("THREAD/GOAL/CLEARED");
+    expect(html).toContain("visible-unmapped");
+    expect(html.match(/runtime-restarted-visible/g)).toHaveLength(1);
+  });
+
+  it("renders an honest project-files placeholder without inventing a file tree", () => {
+    const html = renderToStaticMarkup(<ProjectFilesPlaceholder cwd="/src/project-a" />);
+    expect(html).toContain("/src/project-a");
+    expect(html).toContain("尚未提供文件列表和文件读取接口");
+    expect(html).toContain("接口接入后将在此浏览项目文件");
   });
 
   it("renders history, turn, and item completeness plus an unloaded-page notice", () => {

@@ -19,13 +19,15 @@ if [[ ! -x "${go_bin}" ]]; then
   make -C "${repo_dir}" tools
 fi
 
-mkdir -p "${repo_dir}/.tools/bin"
-"${go_bin}" build -o "${repo_dir}/.tools/bin/codex-remote-fake-host" "${repo_dir}/testdata/fake_host"
-"${go_bin}" build -o "${repo_dir}/.tools/bin/codex-remote-client" "${repo_dir}/cmd/codex-remote-client"
+fake_bin="${tmp_dir}/codex-remote-fake-host"
+client_bin="${tmp_dir}/codex-remote-client"
+"${go_bin}" build -o "${fake_bin}" "${repo_dir}/testdata/fake_host"
+GO_BIN="${go_bin}" "${repo_dir}/scripts/tailscale-native-direct.sh" build \
+  "${client_bin}" "${repo_dir}/cmd/codex-remote-client"
 
 address_file="${tmp_dir}/address"
 fake_log="${tmp_dir}/fake-host.log"
-"${repo_dir}/.tools/bin/codex-remote-fake-host" \
+"${fake_bin}" \
   --listen 127.0.0.1:0 \
   --address-file "${address_file}" \
   >"${fake_log}" 2>&1 &
@@ -45,8 +47,8 @@ if [[ ! -s "${address_file}" ]]; then
   exit 1
 fi
 
-export CODEX_REMOTE_CLIENT_BLACKBOX_BIN="${repo_dir}/.tools/bin/codex-remote-client"
-export CODEX_REMOTE_CLIENT_BLACKBOX_FAKE_BIN="${repo_dir}/.tools/bin/codex-remote-fake-host"
+export CODEX_REMOTE_CLIENT_BLACKBOX_BIN="${client_bin}"
+export CODEX_REMOTE_CLIENT_BLACKBOX_FAKE_BIN="${fake_bin}"
 export CODEX_REMOTE_CLIENT_BLACKBOX_URL="$(tr -d '\r\n' < "${address_file}")"
 export CODEX_REMOTE_CLIENT_BLACKBOX_ADMIN="${CODEX_REMOTE_CLIENT_BLACKBOX_URL/ws:\/\//http://}"
 export CODEX_REMOTE_CLIENT_BLACKBOX_ADMIN="${CODEX_REMOTE_CLIENT_BLACKBOX_ADMIN%/connect}"

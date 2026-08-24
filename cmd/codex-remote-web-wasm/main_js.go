@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
@@ -188,10 +189,11 @@ func (b *bridge) run(callbacks js.Value) {
 		if n.BrowseToURL != nil {
 			b.callback("notifyBrowseToURL", *n.BrowseToURL)
 		}
-		if n.SelfChange != nil {
+		if n.SelfChange != nil || n.NetMap != nil || len(n.PeersChanged) > 0 || len(n.PeersRemoved) > 0 || len(n.PeerChangedPatch) > 0 {
 			if snapshot, err := json.Marshal(buildNetMap(b.lb)); err == nil {
 				b.callback("notifyNetMap", string(snapshot))
 			}
+			b.logNetMapSummary()
 		}
 	})
 	go func() {
@@ -208,50 +210,84 @@ func (b *bridge) connect(rawURL string) error {
 	if err != nil {
 		return err
 	}
+	b.logNetMapSummary()
+	b.diagnostic("connect target resolved url=%s address=%s", diagnosticURL(target.URL), target.Address)
 	b.close("replaced")
 	b.callback("notifySocketState", "connecting", target.Address)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	upgradeStarted := time.Now()
 	dialer := websocket.Dialer{
 		NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return b.dialer.UserDial(ctx, "tcp", target.Address)
+			started := time.Now()
+			b.diagnostic("Tailnet TCP dial start address=%s", target.Address)
+			conn, err := b.dialer.UserDial(ctx, "tcp", target.Address)
+			elapsed := time.Since(started)
+			if err != nil {
+				dialErr := &tailnetTCPDialError{address: target.Address, elapsed: elapsed, err: err}
+				b.diagnostic("%v", dialErr)
+				return nil, dialErr
+			}
+			b.diagnostic("Tailnet TCP dial succeeded address=%s elapsed=%s", target.Address, elapsed.Round(time.Millisecond))
+			return conn, nil
 		},
 		Subprotocols: []string{webtailnet.Subprotocol},
 	}
+	b.diagnostic("Host WebSocket upgrade start url=%s", diagnosticURL(target.URL))
 	conn, response, err := dialer.DialContext(ctx, target.URL, nil)
 	cancel()
+	upgradeElapsed := time.Since(upgradeStarted).Round(time.Millisecond)
 	if err != nil {
+		status := "no HTTP response"
 		if response != nil {
-			return fmt.Errorf("Host WebSocket upgrade failed: %s", response.Status)
+			status = response.Status
 		}
-		return fmt.Errorf("dial Host through Tailnet: %w", err)
+		b.diagnostic("Host WebSocket upgrade failed status=%s elapsed=%s error=%v", status, upgradeElapsed, err)
+		var tcpErr *tailnetTCPDialError
+		if errors.As(err, &tcpErr) {
+			return tcpErr
+		}
+		if response != nil {
+			return fmt.Errorf("Host WebSocket upgrade failed with HTTP status %s after %s: %w", response.Status, upgradeElapsed, err)
+		}
+		return fmt.Errorf("Host WebSocket upgrade failed before HTTP response after %s: %w", upgradeElapsed, err)
 	}
 	if conn.Subprotocol() != webtailnet.Subprotocol {
 		_ = conn.Close()
-		return fmt.Errorf("Host selected WebSocket subprotocol %q, require %q", conn.Subprotocol(), webtailnet.Subprotocol)
+		err := fmt.Errorf("Host selected WebSocket subprotocol %q, require %q", conn.Subprotocol(), webtailnet.Subprotocol)
+		b.diagnostic("Host WebSocket upgrade failed status=%s elapsed=%s error=%v", responseStatus(response), upgradeElapsed, err)
+		return fmt.Errorf("Host WebSocket upgrade failed after %s: %w", upgradeElapsed, err)
 	}
+	b.diagnostic("Host WebSocket upgrade succeeded status=%s elapsed=%s", responseStatus(response), upgradeElapsed)
 	ctx, cancel = context.WithCancel(context.Background())
 	b.mu.Lock()
 	b.conn, b.cancel = conn, cancel
 	b.mu.Unlock()
 	b.callback("notifySocketState", "open", target.Address)
+	b.diagnostic("Host socket open address=%s subprotocol=%s", target.Address, conn.Subprotocol())
 	go b.readLoop(ctx, conn)
 	return nil
 }
 
 func (b *bridge) readLoop(ctx context.Context, conn *websocket.Conn) {
+	b.diagnostic("Host socket read loop started")
 	for {
 		messageType, data, err := conn.ReadMessage()
 		if err != nil {
 			select {
 			case <-ctx.Done():
+				b.diagnostic("Host socket read loop closed by client")
 				return
 			default:
 			}
-			b.finishConn(conn, "error", err.Error())
+			detail := "Host WebSocket read failed: " + err.Error()
+			b.diagnostic("%s", detail)
+			b.finishConn(conn, "error", detail)
 			return
 		}
 		if messageType != websocket.TextMessage {
-			b.finishConn(conn, "error", "Host sent a binary WebSocket message")
+			detail := "Host WebSocket read failed: Host sent a binary WebSocket message"
+			b.diagnostic("%s", detail)
+			b.finishConn(conn, "error", detail)
 			return
 		}
 		b.callback("notifyMessage", string(data))
@@ -268,8 +304,10 @@ func (b *bridge) send(text string) error {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(text)); err != nil {
-		b.finishConn(conn, "error", err.Error())
-		return err
+		detail := "Host WebSocket write failed: " + err.Error()
+		b.diagnostic("%s", detail)
+		b.finishConn(conn, "error", detail)
+		return errors.New(detail)
 	}
 	return nil
 }
@@ -288,6 +326,7 @@ func (b *bridge) close(reason string) {
 		b.writeMu.Unlock()
 		_ = conn.Close()
 		b.callback("notifySocketState", "closed", reason)
+		b.diagnostic("Host socket closed by client")
 	}
 }
 
@@ -301,6 +340,44 @@ func (b *bridge) finishConn(conn *websocket.Conn, state, detail string) {
 	b.mu.Unlock()
 	_ = conn.Close()
 	b.callback("notifySocketState", state, detail)
+}
+
+type tailnetTCPDialError struct {
+	address string
+	elapsed time.Duration
+	err     error
+}
+
+func (e *tailnetTCPDialError) Error() string {
+	return fmt.Sprintf("Tailnet TCP dial failed address=%s elapsed=%s: %v", e.address, e.elapsed.Round(time.Millisecond), e.err)
+}
+
+func (e *tailnetTCPDialError) Unwrap() error { return e.err }
+
+func (b *bridge) diagnostic(format string, args ...any) {
+	b.callback("notifyDiagnostic", fmt.Sprintf(format, args...))
+}
+
+func (b *bridge) logNetMapSummary() {
+	if summary, err := json.Marshal(buildNetMapSummary(b.lb)); err == nil {
+		b.diagnostic("netmap %s", summary)
+	}
+}
+
+func diagnosticURL(rawURL string) string {
+	for i, char := range rawURL {
+		if char == '?' {
+			return rawURL[:i] + "?<omitted>"
+		}
+	}
+	return rawURL
+}
+
+func responseStatus(response *http.Response) string {
+	if response == nil {
+		return "no HTTP response"
+	}
+	return response.Status
 }
 
 func (b *bridge) callback(name string, args ...any) {
@@ -351,6 +428,17 @@ type netMapPeer struct {
 	Online *bool `json:"online,omitempty"`
 }
 
+type netMapNodeSummary struct {
+	Name      string   `json:"name"`
+	Addresses []string `json:"addresses"`
+	Online    *bool    `json:"online,omitempty"`
+}
+
+type netMapSummary struct {
+	Self  netMapNodeSummary   `json:"self"`
+	Peers []netMapNodeSummary `json:"peers"`
+}
+
 func buildNetMap(lb *ipnlocal.LocalBackend) netMap {
 	nm := lb.NetMapWithPeers()
 	if nm == nil {
@@ -368,6 +456,29 @@ func buildNetMap(lb *ipnlocal.LocalBackend) netMap {
 			addresses[i] = a.Addr().String()
 		}
 		return netMapPeer{netMapNode: netMapNode{Name: name, Addresses: addresses, NodeKey: p.Key().String(), MachineKey: p.Machine().String()}, Online: p.Online().Clone()}
+	})
+	return result
+}
+
+func buildNetMapSummary(lb *ipnlocal.LocalBackend) netMapSummary {
+	nm := lb.NetMapWithPeers()
+	if nm == nil {
+		return netMapSummary{}
+	}
+	result := netMapSummary{Self: netMapNodeSummary{
+		Name:      nm.SelfName(),
+		Addresses: mapSliceView(nm.GetAddresses(), func(a netip.Prefix) string { return a.Addr().String() }),
+	}}
+	result.Peers = mapSlice(nm.Peers, func(peer tailcfg.NodeView) netMapNodeSummary {
+		name := peer.Name()
+		if name == "" {
+			name = peer.Hostinfo().Hostname()
+		}
+		addresses := make([]string, peer.Addresses().Len())
+		for i, address := range peer.Addresses().All() {
+			addresses[i] = address.Addr().String()
+		}
+		return netMapNodeSummary{Name: name, Addresses: addresses, Online: peer.Online().Clone()}
 	})
 	return result
 }

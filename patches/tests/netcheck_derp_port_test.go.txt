@@ -1,0 +1,38 @@
+package netcheck
+
+import (
+	"testing"
+
+	"tailscale.com/tailcfg"
+)
+
+func TestCodexRemoteDERPProbeURLHonorsPort(t *testing.T) {
+	tests := []struct {
+		name string
+		node *tailcfg.DERPNode
+		want string
+	}{
+		{
+			name: "unspecified port uses HTTPS default",
+			node: &tailcfg.DERPNode{HostName: "derp.example.test"},
+			want: "https://derp.example.test/derp/probe",
+		},
+		{
+			name: "default HTTPS port omitted",
+			node: &tailcfg.DERPNode{HostName: "derp.example.test", DERPPort: 443},
+			want: "https://derp.example.test/derp/probe",
+		},
+		{
+			name: "custom port included",
+			node: &tailcfg.DERPNode{HostName: "derp.example.test", DERPPort: 57991},
+			want: "https://derp.example.test:57991/derp/probe",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := derpProbeURL(tt.node); got != tt.want {
+				t.Fatalf("derpProbeURL() = %q; want %q", got, tt.want)
+			}
+		})
+	}
+}

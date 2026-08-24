@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { CaretLeft, CaretRight, ChatsCircle, FolderOpen, PaperPlaneRight, Plus, SignOut, StopCircle, TerminalWindow, WifiHigh, WifiSlash } from "@phosphor-icons/react";
 import ContextPanel, { CompletenessNotice } from "./components/ContextPanel.jsx";
-import { CreateDialog, ImportDialog } from "./components/Dialogs.jsx";
+import { OpenProjectDialog } from "./components/Dialogs.jsx";
 import { PendingRequests } from "./components/Requests.jsx";
 import SessionRail from "./components/SessionRail.jsx";
 import { Timeline } from "./components/Timeline.jsx";
 import "./style.css";
+import "./layout-polish.css";
 
 const tail = (value) => String(value || "").toLowerCase().split("_").at(-1);
 const connectedStatus = (status) => ["connected", "ready"].includes(tail(status));
@@ -12,6 +14,30 @@ const liveCodexStatus = (status) => ["running", "approval", "input", "interrupti
 
 function useController(controller) {
   return useSyncExternalStore(controller.subscribe, controller.getState, controller.getState);
+}
+
+export function useMediaQuery(query) {
+  const [matches, setMatches] = useState(() => globalThis.matchMedia?.(query)?.matches || false);
+  useEffect(() => {
+    const media = globalThis.matchMedia?.(query);
+    if (!media) return undefined;
+    const update = () => setMatches(media.matches);
+    update(); media.addEventListener?.("change", update);
+    return () => media.removeEventListener?.("change", update);
+  }, [query]);
+  return matches;
+}
+
+export function readLayoutPreference(key, fallback = false) {
+  try { const stored = globalThis.localStorage?.getItem(key); return stored == null ? fallback : stored === "true"; } catch { return fallback; }
+}
+
+export function toggleMobilePanel(current, requested) {
+  return current === requested ? "" : requested;
+}
+
+export function projectDialogReturnTarget({ isMobile, mobilePanel, source, mobileTrigger }) {
+  return isMobile && mobilePanel ? mobileTrigger : source || mobileTrigger || null;
 }
 
 export function TailnetStatus({ connection, onLogin }) {
@@ -34,26 +60,33 @@ function ConnectionScreen({ connection, controller }) {
   const [error, setError] = useState("");
   const busy = ["connecting", "reconnecting"].includes(tail(connection?.status));
   const connect = async (event) => { event.preventDefault(); setError(""); try { localStorage.setItem("codexRemote.hostUrl", url); await controller.connect({ url }); } catch (reason) { setError(reason.message || String(reason)); } };
-  return <main className="connect-screen"><section className="connect-card"><div className="connect-logo">C</div><p className="eyebrow">CODEX REMOTE</p><h1>连接你的开发机</h1><p>通过 Tailnet 打开 Host 上的 Codex sessions。离开页面不会停止 Host 正在执行的任务。</p><TailnetStatus connection={connection} onLogin={() => controller.openTailnetLogin()} /><form onSubmit={connect}><label>Host WebSocket 地址<input autoFocus value={url} onChange={(event) => setUrl(event.target.value)} placeholder="ws://devbox.example.ts.net/connect" /></label>{(error || connection?.error) && <div className="inline-error">{error || connection.error?.message || String(connection.error)}</div>}<button className="primary connect-button" type="submit" disabled={!url.trim() || busy}>{busy ? connection?.loginURL ? "等待 Tailscale 登录…" : "正在连接…" : "连接 Host"}</button></form>{busy && <small className="connect-hint">保持此页面打开；完成登录后会自动继续连接 Host。</small>}</section></main>;
+  return <main className="connect-screen"><section className="connect-card"><div className="connect-logo"><TerminalWindow size={27} weight="bold" /></div><p className="eyebrow">CODEX REMOTE</p><h1>连接你的开发机</h1><p>通过 Tailnet 打开 Host 上的 Codex sessions。离开页面不会停止 Host 正在执行的任务。</p><TailnetStatus connection={connection} onLogin={() => controller.openTailnetLogin()} /><form onSubmit={connect}><label>Host WebSocket 地址<input autoFocus value={url} onChange={(event) => setUrl(event.target.value)} placeholder="ws://devbox.example.ts.net/connect" /></label>{(error || connection?.error) && <div className="inline-error">{error || connection.error?.message || String(connection.error)}</div>}<button className="primary connect-button" type="submit" disabled={!url.trim() || busy}>{busy ? connection?.loginURL ? "等待 Tailscale 登录…" : "正在连接…" : "连接 Host"}</button></form>{busy && <small className="connect-hint">保持此页面打开；完成登录后会自动继续连接 Host。</small>}</section></main>;
 }
 
 function TopBar({ connection, codex, onDisconnect }) {
   const status = tail(connection?.status); const online = connectedStatus(status);
-  return <header className="top-bar"><div className="mobile-brand">Codex Remote</div><div className="current-title"><strong>{codex?.title || "Codex 工作台"}</strong>{codex?.cwd && <span>{codex.cwd}</span>}</div><div className="connection-pill" data-online={online}><span />{online ? (connection?.hostInfo?.name || connection?.host?.name || "Host 已连接") : status === "reconnecting" ? "正在重连" : "连接已断开"}</div><button className="top-action" type="button" onClick={onDisconnect}>断开</button></header>;
+  return <header className="top-bar"><div className="mobile-brand"><TerminalWindow size={19} />Codex Remote</div><div className="current-title"><strong>{codex?.title || "Codex 工作台"}</strong>{codex?.cwd && <span>{codex.cwd}</span>}</div><div className="connection-pill" data-online={online}>{online ? <WifiHigh size={16} weight="bold" /> : <WifiSlash size={16} />}{online ? (connection?.hostInfo?.name || connection?.host?.name || "Host 已连接") : status === "reconnecting" ? "正在重连" : "连接已断开"}</div><button className="top-action" type="button" onClick={onDisconnect}><SignOut size={16} />断开</button></header>;
 }
 
-function Composer({ controller, codex, draft, connected, activeTurn }) {
+export function Composer({ controller, codex, draft, connected, activeTurn, onStop, stopBusy = false, stopError = "" }) {
   const id = codex?.codexId || codex?.codex_id;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const running = tail(activeTurn?.status) === "running" || tail(codex?.status) === "running" || tail(codex?.status) === "approval" || tail(codex?.status) === "input";
+  const codexStatus = tail(codex?.status);
+  const interrupting = codexStatus === "interrupting";
+  const running = tail(activeTurn?.status) === "running" || ["running", "approval", "input", "interrupting"].includes(codexStatus);
   const send = async () => { if (!id || !draft.trim() || running || busy) return; setBusy(true); setError(""); try { await controller.startTurn(id, { prompt: draft.trim(), options: {} }); controller.setDraft(id, ""); } catch (reason) { setError(reason.message || String(reason)); } finally { setBusy(false); } };
-  return <div className="composer-wrap">{error && <div className="composer-error">{error}</div>}<div className="composer"><textarea aria-label="任务内容" rows="3" value={draft || ""} disabled={!connected || !id || running} placeholder={!id ? "先选择一个 Codex" : running ? "Codex 正在执行当前任务…" : "描述你希望 Codex 完成的任务…"} onChange={(event) => controller.setDraft(id, event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); send(); } }} /><div className="composer-foot"><span>{running ? "任务执行期间不能发送下一条" : "Ctrl/⌘ + Enter 发送"}</span><button className="primary send-button" type="button" disabled={!connected || !id || !draft?.trim() || running || busy} onClick={send}>{busy ? "发送中…" : "发送"}</button></div></div></div>;
+  return <div className="composer-wrap">{(error || stopError) && <div className="composer-error">{error || `停止失败：${stopError}`}</div>}<div className={`composer ${running ? "composer-running" : ""}`}><textarea aria-label="任务内容" rows="3" value={draft || ""} disabled={!connected || !id || running} placeholder={!id ? "先选择一个 Codex" : running ? "Codex 正在执行当前任务…" : "描述你希望 Codex 完成的任务…"} onChange={(event) => controller.setDraft(id, event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); send(); } }} /><div className="composer-foot"><span>{interrupting ? "正在停止当前任务" : running ? "任务执行中，可随时停止" : "Ctrl/⌘ + Enter 发送"}</span>{running ? <button className="stop-button" type="button" disabled={!connected || !id || stopBusy || interrupting} onClick={onStop}><StopCircle size={18} weight="fill" />{stopBusy || interrupting ? "停止中…" : "停止任务"}</button> : <button className="primary send-button" type="button" disabled={!connected || !id || !draft?.trim() || busy} onClick={send}><PaperPlaneRight size={17} weight="fill" />{busy ? "发送中…" : "发送"}</button>}</div></div></div>;
 }
 
 export default function App({ controller }) {
   const state = useController(controller);
-  const [leftCollapsed, setLeftCollapsed] = useState(false); const [rightCollapsed, setRightCollapsed] = useState(false); const [dialog, setDialog] = useState("");
+  const isMobile = useMediaQuery("(max-width: 900px)");
+  const [leftCollapsed, setLeftCollapsed] = useState(() => readLayoutPreference("codexRemote.layout.leftCollapsed")); const [rightCollapsed, setRightCollapsed] = useState(() => readLayoutPreference("codexRemote.layout.rightCollapsed")); const [dialog, setDialog] = useState("");
+  const [mobilePanel, setMobilePanel] = useState("");
+  const sessionsTriggerRef = useRef(null); const contextTriggerRef = useRef(null); const mobileRestoreRef = useRef(null);
+  const mobileProjectTriggerRef = useRef(null); const dialogRestoreRef = useRef(null);
+  const sessionsCloseRef = useRef(null); const contextCloseRef = useRef(null);
   const [stopBusy, setStopBusy] = useState(false); const [stopError, setStopError] = useState("");
   const connection = state.connection || {}; const connected = connectedStatus(connection.status);
   const codexes = state.codexes || []; const selectedId = state.selectedCodexId;
@@ -65,8 +98,52 @@ export default function App({ controller }) {
   useEffect(() => { if (connected && !codexes.length) controller.refreshCodexes().catch?.(() => {}); }, [connected]);
   useEffect(() => { if (!selectedId) return; controller.watchCodex(selectedId).catch?.(() => {}); controller.refreshHistory(selectedId).catch?.(() => {}); return () => { const latest = controller.getState().codexes?.find((item) => (item.codexId || item.codex_id) === selectedId); if (!liveCodexStatus(latest?.status)) controller.unwatchCodex(selectedId).catch?.(() => {}); }; }, [selectedId]);
   useEffect(() => { setStopBusy(false); setStopError(""); }, [selectedId, activeTurn?.turnId, activeTurn?.turn_id]);
+  useEffect(() => { try { localStorage.setItem("codexRemote.layout.leftCollapsed", String(leftCollapsed)); } catch {} }, [leftCollapsed]);
+  useEffect(() => { try { localStorage.setItem("codexRemote.layout.rightCollapsed", String(rightCollapsed)); } catch {} }, [rightCollapsed]);
+  useEffect(() => {
+    if (!isMobile) return;
+    if (mobilePanel === "sessions") sessionsCloseRef.current?.focus();
+    else if (mobilePanel === "context") contextCloseRef.current?.focus();
+    else if (mobileRestoreRef.current) { mobileRestoreRef.current.focus(); mobileRestoreRef.current = null; }
+  }, [isMobile, mobilePanel]);
+  useEffect(() => {
+    if (!dialog && dialogRestoreRef.current) { dialogRestoreRef.current.focus(); dialogRestoreRef.current = null; }
+  }, [dialog]);
+  useEffect(() => {
+    if (!mobilePanel) return undefined;
+    const closeOnEscape = (event) => { if (event.key === "Escape") setMobilePanel(""); };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [mobilePanel]);
+  useEffect(() => { if (!isMobile && mobilePanel) setMobilePanel(""); }, [isMobile, mobilePanel]);
   const actions = useMemo(() => ({ approval: (approval, decision) => controller.respondApproval({ codexId: selectedId, approvalId: approval.approvalId || approval.approval_id, decision }), input: (request, answers) => controller.respondUserInput({ codexId: selectedId, userInputRequestId: request.userInputRequestId || request.user_input_request_id, answers }) }), [controller, selectedId]);
+  const selectCodex = useCallback((codexId) => {
+    // The controller has already projected selection/history failures into UI
+    // state; consume the event-handler promise so React does not report it as
+    // an unhandled rejection as well.
+    controller.selectCodex(codexId).catch(() => {});
+    setMobilePanel("");
+  }, [controller]);
   if (!connected && (tail(connection.status) === "disconnected" || !codexes.length)) return <ConnectionScreen connection={connection} controller={controller} />;
   const stop = async () => { if (stopBusy) return; setStopBusy(true); setStopError(""); try { await controller.interruptTurn(selectedId, activeTurn?.turnId || activeTurn?.turn_id); } catch (reason) { setStopError(reason?.message || String(reason)); } finally { setStopBusy(false); } };
-  return <div className="app-shell"><SessionRail codexes={codexes} selectedId={selectedId} collapsed={leftCollapsed} onToggle={() => setLeftCollapsed((value) => !value)} onSelect={controller.selectCodex} onCreate={() => setDialog("create")} onImport={() => setDialog("import")} /><main className="workspace"><TopBar connection={connection} codex={codex} onDisconnect={controller.disconnect} /><div className="conversation-scroll">{connection.error && <div className="connection-banner">连接不稳定，Host 上的任务仍会继续。<button type="button" onClick={() => controller.connect({ url: connection.url })}>重新连接</button></div>}<CompletenessNotice completeness={view?.completeness} /><Timeline history={history} activeTurn={activeTurn} onStop={stop} stopBusy={stopBusy} stopError={stopError} /><PendingRequests requests={requests} disabled={!connected} onApproval={actions.approval} onUserInput={actions.input} /></div><Composer controller={controller} codex={codex} draft={draft} connected={connected} activeTurn={activeTurn} /></main><ContextPanel view={view} collapsed={rightCollapsed} onToggle={() => setRightCollapsed((value) => !value)} />{dialog === "create" && <CreateDialog controller={controller} onClose={() => setDialog("")} />}{dialog === "import" && <ImportDialog controller={controller} onClose={() => setDialog("")} />}</div>;
+  const toggleMobile = (panel, trigger) => { mobileRestoreRef.current = trigger; setMobilePanel((value) => toggleMobilePanel(value, panel)); };
+  const openProject = (event) => {
+    dialogRestoreRef.current = projectDialogReturnTarget({ isMobile, mobilePanel, source: event?.currentTarget, mobileTrigger: mobileProjectTriggerRef.current });
+    // Drawer-to-dialog is a focus handoff, not a normal drawer close. Let the
+    // dialog's autofocus win instead of restoring focus behind the modal.
+    mobileRestoreRef.current = null;
+    setMobilePanel(""); setDialog("open-project");
+  };
+  const sessionsHidden = isMobile ? mobilePanel !== "sessions" : leftCollapsed;
+  const contextHidden = isMobile ? mobilePanel !== "context" : rightCollapsed;
+  return <div className="app-shell">
+    <nav className="mobile-toolrail" aria-label="移动端工具栏"><div className="mobile-toolrail-mark"><TerminalWindow size={23} weight="bold" /></div><button ref={sessionsTriggerRef} type="button" aria-label="打开会话栏" aria-controls="session-panel" aria-expanded={mobilePanel === "sessions"} onClick={(event) => toggleMobile("sessions", event.currentTarget)}><ChatsCircle size={23} /></button><button ref={mobileProjectTriggerRef} type="button" aria-label="打开项目" onClick={openProject}><Plus size={23} /></button><button ref={contextTriggerRef} type="button" aria-label="打开项目面板" aria-controls="context-panel" aria-expanded={mobilePanel === "context"} onClick={(event) => toggleMobile("context", event.currentTarget)}><FolderOpen size={23} /></button></nav>
+    <SessionRail codexes={codexes} selectedId={selectedId} collapsed={leftCollapsed} mobileOpen={mobilePanel === "sessions"} hidden={sessionsHidden} closeButtonRef={sessionsCloseRef} onSelect={selectCodex} onOpenProject={openProject} onMobileClose={() => setMobilePanel("")} />
+    <button className={`edge-toggle left-edge-toggle ${leftCollapsed ? "is-collapsed" : ""}`} type="button" aria-label={leftCollapsed ? "展开会话栏" : "收起会话栏"} aria-controls="session-panel" aria-expanded={!leftCollapsed} onClick={() => setLeftCollapsed((value) => !value)}>{leftCollapsed ? <CaretRight size={15} /> : <CaretLeft size={15} />}</button>
+    <main className="workspace" inert={isMobile && Boolean(mobilePanel)} aria-hidden={isMobile && Boolean(mobilePanel)}><TopBar connection={connection} codex={codex} onDisconnect={controller.disconnect} /><div className="conversation-scroll">{connection.error && <div className="connection-banner">连接不稳定，Host 上的任务仍会继续。<button type="button" onClick={() => controller.connect({ url: connection.url })}>重新连接</button></div>}<CompletenessNotice completeness={view?.completeness} /><Timeline history={history} activeTurn={activeTurn} onStop={stop} stopBusy={stopBusy} stopError={stopError} /><PendingRequests requests={requests} disabled={!connected} onApproval={actions.approval} onUserInput={actions.input} /></div><Composer controller={controller} codex={codex} draft={draft} connected={connected} activeTurn={activeTurn} onStop={stop} stopBusy={stopBusy} stopError={stopError} /></main>
+    <button className={`edge-toggle right-edge-toggle ${rightCollapsed ? "is-collapsed" : ""}`} type="button" aria-label={rightCollapsed ? "展开项目面板" : "收起项目面板"} aria-controls="context-panel" aria-expanded={!rightCollapsed} onClick={() => setRightCollapsed((value) => !value)}>{rightCollapsed ? <CaretLeft size={15} /> : <CaretRight size={15} />}</button>
+    <ContextPanel view={view} collapsed={rightCollapsed} mobileOpen={mobilePanel === "context"} hidden={contextHidden} closeButtonRef={contextCloseRef} onMobileClose={() => setMobilePanel("")} />
+    {mobilePanel && <button className="drawer-backdrop" type="button" aria-label="关闭移动面板" onClick={() => setMobilePanel("")} />}
+    {dialog === "open-project" && <OpenProjectDialog controller={controller} onClose={() => setDialog("")} />}
+  </div>;
 }

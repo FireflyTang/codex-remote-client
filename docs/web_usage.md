@@ -59,20 +59,33 @@ idle, running, waiting for approval, waiting for an answer, or unavailable.
 Select a row to load its history and live view. Active sessions continue to be
 watched over the same Host connection.
 
-To create a Codex:
+The left rail has one project entry point: **＋ 打开项目**.
 
-1. Click **新建 Codex**.
-2. Enter its Host-side working directory. **浏览** lists directories beneath
-   the entered path.
-3. Optionally enter a title and allow creation of a missing directory.
-4. Click **创建并打开**.
+1. Enter the Host-side **项目目录**, or click **浏览**. The directory browser
+   supports continuous navigation through child directories, **↑ 上级** and
+   path breadcrumbs. Use **选择当前目录** to keep the directory currently
+   shown, then click **继续**.
+2. The client asks the Host for native Codex Sessions associated with that
+   directory and presents all available actions in one list:
+   - choose **新建空白 Codex**, optionally provide a title, then click
+     **新建并打开**;
+   - choose a candidate marked **导入历史**, then click **导入并打开**;
+   - choose a candidate marked **打开已有** when the Session is already
+     managed, then click **打开 Codex**.
+3. Use **返回修改目录** if the selected directory is not the intended project.
 
-To import a native Codex session:
+If a typed directory does not exist, the client shows **创建这个目录？** before
+performing any action. **创建目录并打开** creates it on the Host and starts a
+blank Codex there; **取消** returns to the directory step.
 
-1. Click **导入 Session**.
-2. Enter the project directory and click **查找**.
-3. Select a discovered session and click **导入并打开**. If it is already
-   managed by the Host, the UI opens the existing Codex instead.
+The right panel has two tabs:
+
+- **任务上下文** shows the selected Codex directory and state, pending request
+  count, file changes reported by the current turn, warnings, and identifiers.
+- **项目文件** currently explains that the Host protocol has no arbitrary file
+  list or file read RPC. It is a capability placeholder, not a working file
+  browser and not a separate sandbox. File changes and unified diffs delivered
+  by turn events remain visible in the task timeline and task context.
 
 To run work, type a task in the composer and click **发送** or press
 `Ctrl+Enter` (`Command+Enter` on macOS). The timeline renders agent messages,
@@ -130,5 +143,6 @@ the real Host implementation or requiring a Tailnet login.
 - A real Tailnet login plus real Codex Remote Host has not yet been exercised
   as a joint integration test.
 - The current protocol has no session rename, session deletion, or arbitrary
-  workspace file-list/read/download operations. The UI can show file changes
-  and diffs supplied by Codex turn events, but it is not a file browser.
+  project file-list/read/download operations. The **项目文件** tab is an honest
+  capability placeholder; the UI can still show file changes and diffs supplied
+  by Codex turn events.

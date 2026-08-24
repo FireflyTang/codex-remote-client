@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	remotev1 "github.com/FireflyTang/codex-remote-client/protocol/gen/go/codex/remote/v1"
+	remotev1 "github.com/FireflyTang/codex-remote-protocol/gen/go/codex/remote/v1"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 

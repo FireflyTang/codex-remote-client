@@ -31,6 +31,115 @@ function ensureTurn(view, turnId) {
   return view.activeTurn;
 }
 
+function turnId(turn) {
+  return turn?.turnId || turn?.turn_id || "";
+}
+
+function isRunningTurn(turn) {
+  return turn?.status === "TURN_STATUS_RUNNING" || turn?.status === "running";
+}
+
+const MONOTONIC_TEXT_FIELDS = new Set([
+  "text", "output", "unifiedDiff", "unified_diff", "resultSummary", "result_summary", "summary",
+]);
+const TERMINAL_TURN_STATUSES = new Set([
+  "TURN_STATUS_COMPLETED", "TURN_STATUS_FAILED", "TURN_STATUS_INTERRUPTED",
+]);
+const TERMINAL_ITEM_STATUSES = new Set([
+  "ITEM_STATUS_COMPLETED", "ITEM_STATUS_FAILED", "ITEM_STATUS_CANCELLED",
+]);
+
+function mergeStatus(left, right, terminalStatuses) {
+  if (!right || right.endsWith("_UNSPECIFIED")) return left;
+  if (terminalStatuses.has(left) && !terminalStatuses.has(right)) return left;
+  return right;
+}
+
+function mergeValue(left, right, key = "") {
+  if (right === undefined || right === null) return clone(left);
+  if (left === undefined || left === null) return clone(right);
+  if (typeof left === "string" && typeof right === "string") {
+    if (MONOTONIC_TEXT_FIELDS.has(key)) return right.length >= left.length ? right : left;
+    return right || left;
+  }
+  if (Array.isArray(left) && Array.isArray(right)) return clone(right.length ? right : left);
+  if (typeof left === "object" && typeof right === "object" && !Array.isArray(left) && !Array.isArray(right)) {
+    const out = clone(left);
+    for (const [childKey, value] of Object.entries(right)) out[childKey] = mergeValue(left[childKey], value, childKey);
+    return out;
+  }
+  return clone(right);
+}
+
+function itemId(item) {
+  return item?.itemId || item?.item_id || "";
+}
+
+function mergeItemSnapshots(left, right) {
+  const merged = mergeValue(left, right);
+  merged.status = mergeStatus(left?.status, right?.status, TERMINAL_ITEM_STATUSES);
+  return merged;
+}
+
+export function mergeTurnSnapshots(left, right) {
+  if (!left) return clone(right);
+  if (!right) return clone(left);
+  const merged = mergeValue(left, right);
+  merged.status = mergeStatus(left.status, right.status, TERMINAL_TURN_STATUSES);
+  const rightById = new Map((right.items || []).map((item) => [itemId(item), item]));
+  const seen = new Set();
+  merged.items = (left.items || []).map((item) => {
+    const id = itemId(item);
+    if (id) seen.add(id);
+    return id && rightById.has(id) ? mergeItemSnapshots(item, rightById.get(id)) : clone(item);
+  });
+  for (const item of right.items || []) {
+    const id = itemId(item);
+    if (!id || !seen.has(id)) {
+      merged.items.push(clone(item));
+      if (id) seen.add(id);
+    }
+  }
+  merged.completeness = mergeCompleteness(left.completeness, right.completeness);
+  return merged;
+}
+
+export function mergeHistorySnapshots(left, right) {
+  if (!left) return clone(right);
+  if (!right) return clone(left);
+  const merged = mergeValue(left, right);
+  const rightById = new Map((right.turns || []).map((turn) => [turnId(turn), turn]));
+  const seen = new Set();
+  merged.turns = (left.turns || []).map((turn) => {
+    const id = turnId(turn);
+    if (id) seen.add(id);
+    return id && rightById.has(id) ? mergeTurnSnapshots(turn, rightById.get(id)) : clone(turn);
+  });
+  for (const turn of right.turns || []) {
+    const id = turnId(turn);
+    if (!id || !seen.has(id)) {
+      merged.turns.push(clone(turn));
+      if (id) seen.add(id);
+    }
+  }
+  merged.completeness = mergeCompleteness(left.completeness, right.completeness);
+  return merged;
+}
+
+export function handoffRetainedTurn(view, history) {
+  const retained = view?.activeTurn || view?.active_turn;
+  const retainedId = turnId(retained);
+  if (!retainedId || isRunningTurn(retained)) return { view, history, handedOff: false };
+  const index = (history?.turns || []).findIndex((turn) => turnId(turn) === retainedId);
+  if (index < 0) return { view, history, handedOff: false };
+  const enrichedHistory = clone(history);
+  enrichedHistory.turns[index] = mergeTurnSnapshots(retained, history.turns[index]);
+  const next = clone(view);
+  delete next.activeTurn;
+  delete next.active_turn;
+  return { view: next, history: enrichedHistory, handedOff: true };
+}
+
 function findItem(turn, itemId) {
   return turn.items.find((item) => item.itemId === itemId);
 }
@@ -38,7 +147,7 @@ function findItem(turn, itemId) {
 function upsertItem(turn, item) {
   const index = turn.items.findIndex((old) => old.itemId === item.itemId);
   if (index < 0) turn.items.push(clone(item));
-  else turn.items[index] = clone(item);
+  else turn.items[index] = mergeItemSnapshots(turn.items[index], item);
 }
 
 function pendingIdentity(pending) {
@@ -51,7 +160,8 @@ function recalculateStatus(view) {
   if (!view.codex) return;
   if (view.pendingRequests.some((request) => request.approval)) view.codex.status = "CODEX_STATUS_WAITING_FOR_APPROVAL";
   else if (view.pendingRequests.some((request) => request.userInput)) view.codex.status = "CODEX_STATUS_WAITING_FOR_USER_INPUT";
-  else if (view.activeTurn) view.codex.status = "CODEX_STATUS_RUNNING";
+  else if (isRunningTurn(view.activeTurn || view.active_turn)) view.codex.status = "CODEX_STATUS_RUNNING";
+  else if ((view.activeTurn || view.active_turn)?.status === "TURN_STATUS_FAILED") view.codex.status = "CODEX_STATUS_ERROR";
   else view.codex.status = "CODEX_STATUS_IDLE";
 }
 
@@ -133,7 +243,11 @@ export function applyEvent(entry, rawEvent, hostRunId) {
       view.codex.status = "CODEX_STATUS_RUNNING";
       view.codex.activeTurnId = update.turnId;
     } else {
-      view.activeTurn = undefined;
+      // Keep the just-finished live snapshot visible until ListHistory has
+      // materialized this exact turn. The controller swaps the two sources in
+      // one state publication, so the UI never observes an empty frame.
+      const turn = ensureTurn(view, update.turnId);
+      Object.assign(turn, clone(update));
       view.codex ||= { codexId: rawEvent.codexId };
       view.codex.status = update.status === "TURN_STATUS_FAILED" ? "CODEX_STATUS_ERROR" : "CODEX_STATUS_IDLE";
       view.codex.activeTurnId = "";

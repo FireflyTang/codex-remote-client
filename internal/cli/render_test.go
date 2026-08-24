@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	remotev1 "github.com/FireflyTang/codex-remote-client/protocol/gen/go/codex/remote/v1"
+	remotev1 "github.com/FireflyTang/codex-remote-protocol/gen/go/codex/remote/v1"
 )
 
 func pendingEvent(codexID string, pending *remotev1.PendingRequest) *remotev1.Event {

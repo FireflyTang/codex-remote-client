@@ -4,6 +4,92 @@ import { collectBrowserIssues, connect, lastRequest, startFixture } from "./harn
 let fixture;
 let browserIssues;
 
+async function openProject(page) {
+  const before = (await fixture.state()).requests.filter((request) => request.operation === "listDirectories").length;
+  await page.getByRole("button", { name: "打开项目" }).click();
+  const dialog = page.getByRole("dialog", { name: "打开项目" });
+  const browser = dialog.getByRole("region", { name: "目录浏览器" });
+  const refresh = browser.getByRole("button", { name: "刷新" });
+  await expect(browser).toBeVisible();
+  await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "listDirectories").length).toBeGreaterThan(before);
+  await expect(refresh).toBeEnabled();
+  await refresh.focus();
+  await expect(refresh).toBeFocused();
+  return dialog;
+}
+
+async function loadDirectoryThrough(dialog, control, path) {
+  const before = (await fixture.state()).requests.filter((request) => request.operation === "listDirectories").length;
+  await control.click();
+  await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "listDirectories").length).toBeGreaterThan(before);
+  await expect(dialog.locator(".chosen-directory code")).toHaveAttribute("title", path);
+  await expect(dialog.getByRole("button", { name: "刷新" })).toBeEnabled();
+}
+
+async function chooseListedProject(page, cwd) {
+  const dialog = await openProject(page);
+  const browser = dialog.getByRole("region", { name: "目录浏览器" });
+  const parts = cwd.split("/").filter(Boolean);
+  expect(parts[0]).toBe("work");
+  await loadDirectoryThrough(dialog, browser.getByRole("navigation", { name: "当前目录" }).getByRole("button", { name: "work", exact: true }), "/work");
+  let current = "/work";
+  for (const part of parts.slice(1)) {
+    current += `/${part}`;
+    await loadDirectoryThrough(dialog, browser.locator(".directory-list").getByRole("button", { name: new RegExp(`${part.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}$`) }), current);
+  }
+  await browser.getByRole("button", { name: "选择当前目录" }).click();
+  return dialog;
+}
+
+async function enterProjectPath(page, cwd) {
+  const dialog = await openProject(page);
+  const toggle = dialog.getByRole("button", { name: "输入路径" });
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  const input = dialog.getByLabel("手工输入项目目录");
+  await expect(input).toBeVisible();
+  await input.fill(cwd);
+  return dialog;
+}
+
+async function startHistoryHandoff(page, result, delayMs = 900) {
+  await fixture.admin(`history-handoff?codexId=codex-alpha&delayMs=${delayMs}&result=${result}`);
+  const before = (await fixture.state()).requests.filter((request) => request.operation === "listHistory" && request.payload.codexId === "codex-alpha").length;
+  await page.getByLabel("任务内容").fill(`History handoff ${result}`);
+  await page.getByRole("button", { name: "发送" }).click();
+  await expect(page.getByText("live bash output", { exact: true })).toBeVisible();
+  const tool = page.getByRole("button", { name: /inspect_workspace/ });
+  await expect(tool).toBeVisible();
+  await expect(page.getByText("tool result from live stream", { exact: true })).toBeVisible();
+  await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "listHistory" && request.payload.codexId === "codex-alpha").length).toBeGreaterThan(before);
+}
+
+async function expandItem(button) {
+  if (await button.getAttribute("aria-expanded") !== "true") await button.click();
+}
+
+async function expectRetainedTerminalTurn(page, { historyFinal = null } = {}) {
+  const command = page.getByRole("button", { name: /bash -lc printf handoff-output/ });
+  const tool = page.getByRole("button", { name: /inspect_workspace/ });
+  await expect(command).toHaveCount(1);
+  await expect(tool).toHaveCount(1);
+  const terminalCard = page.locator(".activity-card").filter({ has: command });
+  await expect(terminalCard).toHaveCount(1);
+  await expect(terminalCard.getByText("任务完成", { exact: true })).toBeVisible();
+  await expect(page.getByText("Codex 正在工作", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /停止/ })).toHaveCount(0);
+  await expandItem(command);
+  await expect(terminalCard.getByText("live bash output", { exact: true })).toBeVisible();
+  await expandItem(tool);
+  await expect(terminalCard.getByText("tool result from live stream", { exact: true })).toBeVisible();
+  const final = page.getByText("Final agent message from thin history", { exact: true });
+  if (historyFinal !== null) await expect(final).toHaveCount(historyFinal ? 1 : 0);
+  if (historyFinal) {
+    const turn = page.locator(".conversation-turn").filter({ has: command }).filter({ has: final });
+    await expect(turn).toHaveCount(1);
+  }
+}
+
 test.beforeEach(async ({ page }) => {
   browserIssues = collectBrowserIssues(page);
   fixture = await startFixture();
@@ -19,16 +105,18 @@ test.afterEach(async () => {
 test("connects through the explicit loopback seam and renders multiple Codex sessions plus all seven item kinds", async ({ page }) => {
   await expect(page.getByRole("navigation", { name: "Codex 会话" })).toContainText("Alpha workspace");
   await expect(page.getByRole("navigation", { name: "Codex 会话" })).toContainText("Beta approvals");
+  await expect(page.getByRole("button", { name: "打开项目" })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: /新建 Codex|导入 Session/ })).toHaveCount(0);
   await expect(page.getByText("Inspect the browser client")).toBeVisible();
   await expect(page.getByText("The browser client is ready.")).toBeVisible();
   await expect(page.getByRole("main").getByText("history page bounded", { exact: true })).toBeVisible();
   await expect(page.getByRole("main").getByText("turn history clipped", { exact: true })).toBeVisible();
   await expect(page.getByRole("main").getByText("item history partial", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: /分析摘要/ })).toBeVisible();
+  await expect(page.getByRole("region", { name: "分析摘要" })).toBeVisible();
   await expect(page.getByText("Connect to Host")).toBeVisible();
   await expect(page.getByRole("button", { name: /go test \.\/\.\.\./ })).toBeVisible();
   await expect(page.getByRole("button", { name: /read_file/ })).toBeVisible();
-  await expect(page.getByRole("button", { name: /文件修改/ })).toBeVisible();
+  await expect(page.getByRole("region", { name: "文件修改" }).first()).toBeVisible();
   await page.getByRole("button", { name: /go test \.\/\.\.\./ }).click();
   await expect(page.getByText("ok all packages")).toBeVisible();
   await expect(page.getByText("web/src/App.jsx")).toBeVisible();
@@ -45,30 +133,306 @@ test("connects through the explicit loopback seam and renders multiple Codex ses
   }
 });
 
-test("browses directories, creates a Codex, discovers a native session, and imports it", async ({ page }) => {
-  await page.getByRole("button", { name: "新建 Codex" }).click();
-  await page.getByLabel("工作目录").fill("/work");
-  await page.getByRole("button", { name: "浏览" }).click();
-  await page.getByRole("button", { name: "new-project" }).click();
-  await page.getByLabel("标题（可选）").fill("Browser-created project");
-  await page.getByLabel("目录不存在时自动创建").check();
-  await page.getByRole("button", { name: "创建并打开" }).click();
-  await expect(page.getByRole("main").getByText("Browser-created project", { exact: true })).toBeVisible();
+test("places desktop edge toggles at the vertical midpoint and persists collapsed side panels across reload", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const left = page.locator(".session-rail");
+  const right = page.locator(".context-panel");
+  const leftToggle = page.getByRole("button", { name: "收起会话栏" });
+  const rightToggle = page.getByRole("button", { name: "收起项目面板" });
+  const leftID = await left.getAttribute("id");
+  const rightID = await right.getAttribute("id");
+  expect(leftID).toBeTruthy();
+  expect(rightID).toBeTruthy();
+  await expect(leftToggle).toHaveAttribute("aria-expanded", "true");
+  await expect(leftToggle).toHaveAttribute("aria-controls", leftID);
+  await expect(rightToggle).toHaveAttribute("aria-expanded", "true");
+  await expect(rightToggle).toHaveAttribute("aria-controls", rightID);
+  const [leftBox, rightBox, leftToggleBox, rightToggleBox] = await Promise.all([left.boundingBox(), right.boundingBox(), leftToggle.boundingBox(), rightToggle.boundingBox()]);
+  expect(Math.abs((leftToggleBox.x + leftToggleBox.width / 2) - (leftBox.x + leftBox.width))).toBeLessThanOrEqual(32);
+  expect(Math.abs((rightToggleBox.x + rightToggleBox.width / 2) - rightBox.x)).toBeLessThanOrEqual(32);
+  expect(Math.abs((leftToggleBox.y + leftToggleBox.height / 2) - 450)).toBeLessThanOrEqual(70);
+  expect(Math.abs((rightToggleBox.y + rightToggleBox.height / 2) - 450)).toBeLessThanOrEqual(70);
 
-  let state = await fixture.state();
-  expect(lastRequest(state, "createCodex").payload).toEqual({ cwd: "/work/new-project", title: "Browser-created project", createDirectoryIfMissing: true });
+  await leftToggle.click();
+  await rightToggle.click();
+  await expect.poll(async () => (await left.boundingBox())?.width || 0).toBeLessThanOrEqual(10);
+  await expect.poll(async () => (await right.boundingBox())?.width || 0).toBeLessThanOrEqual(10);
+  await expect(page.getByRole("button", { name: "展开会话栏" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "展开项目面板" })).toBeVisible();
+  const expandLeft = page.getByRole("button", { name: "展开会话栏" });
+  const expandRight = page.getByRole("button", { name: "展开项目面板" });
+  await expect(expandLeft).toHaveAttribute("aria-expanded", "false");
+  await expect(expandLeft).toHaveAttribute("aria-controls", leftID);
+  await expect(expandRight).toHaveAttribute("aria-expanded", "false");
+  await expect(expandRight).toHaveAttribute("aria-controls", rightID);
+  await expect(left).toHaveAttribute("aria-hidden", "true");
+  await expect(left).toHaveAttribute("inert", "");
+  await expect(right).toHaveAttribute("aria-hidden", "true");
+  await expect(right).toHaveAttribute("inert", "");
+  await left.locator("button").first().evaluate((element) => element.focus());
+  expect(await page.evaluate((id) => document.activeElement?.closest(`#${id}`) !== null, leftID)).toBe(false);
+  await right.locator("button").first().evaluate((element) => element.focus());
+  expect(await page.evaluate((id) => document.activeElement?.closest(`#${id}`) !== null, rightID)).toBe(false);
+  await expandLeft.focus();
+  await page.keyboard.press("Tab");
+  expect(await page.evaluate(([leftPanelID, rightPanelID]) => Boolean(document.activeElement?.closest(`#${leftPanelID},#${rightPanelID}`)), [leftID, rightID])).toBe(false);
 
-  await page.getByRole("button", { name: "导入 Session" }).click();
-  await page.getByLabel("项目目录").fill("/work/import");
-  await page.getByRole("button", { name: "查找" }).click();
-  await expect(page.getByText("Recovered native session", { exact: true })).toBeVisible();
-  await page.getByText("Recovered native session", { exact: true }).click();
+  await page.reload();
+  await page.getByLabel("Host WebSocket 地址").fill(fixture.wsURL);
+  await page.getByRole("button", { name: "连接 Host" }).click();
+  await expect(page.getByText("Browser Fake Host").first()).toBeVisible();
+  await expect.poll(async () => (await page.locator(".session-rail").boundingBox())?.width || 0).toBeLessThanOrEqual(10);
+  await expect.poll(async () => (await page.locator(".context-panel").boundingBox())?.width || 0).toBeLessThanOrEqual(10);
+  await page.getByRole("button", { name: "展开会话栏" }).click();
+  await page.getByRole("button", { name: "展开项目面板" }).click();
+  await expect.poll(async () => (await page.locator(".session-rail").boundingBox())?.width || 0).toBeGreaterThan(200);
+  await expect.poll(async () => (await page.locator(".context-panel").boundingBox())?.width || 0).toBeGreaterThan(200);
+  await expect(page.locator(".session-rail")).not.toHaveAttribute("inert", "");
+  await expect(page.locator(".context-panel")).not.toHaveAttribute("inert", "");
+});
+
+test("uses a 72px mobile rail to open mutually exclusive session and context drawers", async ({ page }) => {
+  await page.setViewportSize({ width: 760, height: 900 });
+  const mobileRail = page.locator(".mobile-toolrail");
+  await expect(mobileRail).toBeVisible();
+  const railBox = await mobileRail.boundingBox();
+  expect(railBox.width).toBeGreaterThanOrEqual(70);
+  expect(railBox.width).toBeLessThanOrEqual(74);
+  const sessions = mobileRail.getByRole("button", { name: "打开会话栏" });
+  const context = mobileRail.getByRole("button", { name: "打开项目面板" });
+  const sessionDrawer = page.getByRole("navigation", { name: "Codex 会话" });
+  const sessionPanel = page.locator(".session-rail");
+  const contextDrawer = page.locator(".context-panel");
+  const backdrop = page.locator(".drawer-backdrop");
+  const workspace = page.locator(".workspace");
+  const sessionPanelID = await sessionPanel.getAttribute("id");
+  const contextPanelID = await contextDrawer.getAttribute("id");
+  expect(sessionPanelID).toBeTruthy();
+  expect(contextPanelID).toBeTruthy();
+  await expect(sessions).toHaveAttribute("aria-expanded", "false");
+  await expect(sessions).toHaveAttribute("aria-controls", sessionPanelID);
+  await expect(context).toHaveAttribute("aria-expanded", "false");
+  await expect(context).toHaveAttribute("aria-controls", contextPanelID);
+  await expect(sessionPanel).toHaveAttribute("aria-hidden", "true");
+  await expect(sessionPanel).toHaveAttribute("inert", "");
+  await expect(contextDrawer).toHaveAttribute("aria-hidden", "true");
+  await expect(contextDrawer).toHaveAttribute("inert", "");
+  await sessions.focus();
+  await page.keyboard.press("Tab");
+  expect(await page.evaluate(([sessionID, contextID]) => Boolean(document.activeElement?.closest(`#${sessionID},#${contextID}`)), [sessionPanelID, contextPanelID])).toBe(false);
+
+  await expect.poll(async () => { const box = await sessionPanel.boundingBox(); return box.x + box.width; }).toBeLessThanOrEqual(72);
+  await expect.poll(async () => (await contextDrawer.boundingBox()).x).toBeGreaterThanOrEqual(760);
+  await sessions.click();
+  await expect(sessions).toHaveAttribute("aria-expanded", "true");
+  await expect(context).toHaveAttribute("aria-expanded", "false");
+  await expect.poll(async () => (await sessionPanel.boundingBox()).x).toBeGreaterThanOrEqual(70);
+  await expect.poll(async () => (await contextDrawer.boundingBox()).x).toBeGreaterThanOrEqual(760);
+  await expect(backdrop).toBeVisible();
+  await expect(sessionPanel).not.toHaveAttribute("inert", "");
+  await expect(contextDrawer).toHaveAttribute("inert", "");
+  await expect(workspace).toHaveAttribute("inert", "");
+  expect(await page.evaluate((id) => Boolean(document.activeElement?.closest(`#${id}`)), sessionPanelID)).toBe(true);
+  await workspace.locator(".top-action").evaluate((element) => element.focus());
+  expect(await page.evaluate(() => Boolean(document.activeElement?.closest(".workspace")))).toBe(false);
+  await page.keyboard.press("Escape");
+  await expect(sessions).toBeFocused();
+  await expect(sessions).toHaveAttribute("aria-expanded", "false");
+
+  await sessions.click();
+  await expect.poll(async () => (await sessionPanel.boundingBox()).x).toBeGreaterThanOrEqual(70);
+  await expect(backdrop).toBeVisible();
+  await page.getByRole("button", { name: "关闭移动面板" }).click({ position: { x: 680, y: 20 } });
+  await expect(sessions).toBeFocused();
+  await expect.poll(async () => { const box = await sessionPanel.boundingBox(); return box.x + box.width; }).toBeLessThanOrEqual(72);
+
+  await context.click();
+  await expect(context).toHaveAttribute("aria-expanded", "true");
+  await expect(sessions).toHaveAttribute("aria-expanded", "false");
+  await expect.poll(async () => (await contextDrawer.boundingBox()).x).toBeLessThan(760);
+  await expect(sessionPanel).toHaveAttribute("inert", "");
+  await expect(contextDrawer).not.toHaveAttribute("inert", "");
+  await expect(workspace).toHaveAttribute("inert", "");
+  expect(await page.evaluate((id) => Boolean(document.activeElement?.closest(`#${id}`)), contextPanelID)).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(context).toBeFocused();
+  await expect(context).toHaveAttribute("aria-expanded", "false");
+  await expect(workspace).not.toHaveAttribute("inert", "");
+});
+
+test("moves focus from the mobile Session drawer into Open Project and restores it to a visible entry", async ({ page }) => {
+  await page.setViewportSize({ width: 760, height: 900 });
+  const toolrail = page.locator(".mobile-toolrail");
+  const sessionsTrigger = toolrail.getByRole("button", { name: "打开会话栏" });
+  const sessionPanel = page.locator(".session-rail");
+  await sessionsTrigger.click();
+  await expect(sessionPanel.getByRole("button", { name: "关闭会话栏" })).toBeFocused();
+
+  await sessionPanel.getByRole("button", { name: "打开项目" }).click();
+  const dialog = page.getByRole("dialog", { name: "打开项目" });
+  await expect(dialog).toBeVisible();
+  const browser = dialog.getByRole("region", { name: "目录浏览器" });
+  const refresh = browser.getByRole("button", { name: "刷新" });
+  await expect(browser).toBeVisible();
+  await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "listDirectories").length).toBeGreaterThan(0);
+  await expect(refresh).toBeEnabled();
+  await refresh.focus();
+  await expect(refresh).toBeFocused();
+  expect(await page.evaluate(() => Boolean(document.activeElement?.closest(".mobile-toolrail,.session-rail,.workspace")))).toBe(false);
+  await expect(sessionPanel).toHaveAttribute("aria-hidden", "true");
+  await expect(sessionPanel).toHaveAttribute("inert", "");
+
+  await dialog.getByRole("button", { name: "关闭" }).click();
+  await expect(dialog).toHaveCount(0);
+  const restored = toolrail.getByRole("button", { name: "打开项目", exact: true });
+  await expect(restored).toBeFocused();
+  await expect(restored).toBeVisible();
+  await expect(sessionsTrigger).toHaveAttribute("aria-expanded", "false");
+  await expect.poll(async () => { const box = await sessionPanel.boundingBox(); return box.x + box.width; }).toBeLessThanOrEqual(72);
+  await expect(page.locator(".workspace")).not.toHaveAttribute("inert", "");
+});
+
+test("navigates two directory levels by clicking children and can return to the parent", async ({ page }) => {
+  const dialog = await openProject(page);
+  const browser = dialog.getByRole("region", { name: "目录浏览器" });
+  const before = (await fixture.state()).requests.filter((request) => request.operation === "listDirectories").length;
+  await loadDirectoryThrough(dialog, browser.getByRole("navigation", { name: "当前目录" }).getByRole("button", { name: "work", exact: true }), "/work");
+  await loadDirectoryThrough(dialog, browser.locator(".directory-list").getByRole("button", { name: /projects$/ }), "/work/projects");
+  await expect(browser.locator(".directory-list").getByRole("button", { name: /demo$/ })).toBeVisible();
+  await loadDirectoryThrough(dialog, browser.locator(".directory-list").getByRole("button", { name: /demo$/ }), "/work/projects/demo");
+  await expect(browser.locator(".directory-list").getByRole("button", { name: /src$/ })).toBeVisible();
+  await loadDirectoryThrough(dialog, browser.getByRole("button", { name: /上级/ }), "/work/projects");
+  await expect(browser.locator(".directory-list").getByRole("button", { name: /demo$/ })).toBeVisible();
+
+  const calls = (await fixture.state()).requests.filter((request) => request.operation === "listDirectories").slice(before).map((request) => request.payload.parentPath);
+  expect(calls).toEqual(["/work", "/work/projects", "/work/projects/demo", "/work/projects"]);
+});
+
+test("creates a new Codex when the selected existing directory has no session candidates", async ({ page }) => {
+  await chooseListedProject(page, "/work/projects/empty");
+  await page.getByRole("button", { name: "继续" }).click();
+  await expect(page.getByText("这个目录没有可导入的历史 Session，仍可新建 Codex。")).toBeVisible();
+  await expect(page.getByRole("radio", { name: /新建空白 Codex/ })).toBeChecked();
+  await page.getByLabel("标题（可选）").fill("Empty project Codex");
+  await page.getByRole("button", { name: "新建并打开" }).click();
+  await expect(page.getByRole("main").getByText("Empty project Codex", { exact: true })).toBeVisible();
+
+  const state = await fixture.state();
+  expect(lastRequest(state, "listSessionCandidates").payload.cwd).toBe("/work/projects/empty");
+  expect(lastRequest(state, "createCodex").payload).toEqual({ cwd: "/work/projects/empty", title: "Empty project Codex", createDirectoryIfMissing: false });
+});
+
+test("imports a discovered ordinary session while retaining the explicit new-Codex choice", async ({ page }) => {
+  await chooseListedProject(page, "/work/projects/import");
+  await page.getByRole("button", { name: "继续" }).click();
+  await expect(page.getByRole("radio", { name: /新建空白 Codex/ })).toBeVisible();
+  await page.getByRole("radio", { name: /Recovered native session/ }).check();
   await page.getByRole("button", { name: "导入并打开" }).click();
   await expect(page.getByRole("main").getByText("Recovered native session", { exact: true })).toBeVisible();
 
-  state = await fixture.state();
-  expect(lastRequest(state, "listSessionCandidates").payload.cwd).toBe("/work/import");
+  const state = await fixture.state();
+  expect(lastRequest(state, "listSessionCandidates").payload.cwd).toBe("/work/projects/import");
   expect(lastRequest(state, "importSession").payload).toEqual({ sessionId: "native-session-7", source: "rollout" });
+});
+
+test("opens a managed candidate directly without importing or creating and still offers new", async ({ page }) => {
+  const before = await fixture.state();
+  await chooseListedProject(page, "/work/projects/managed");
+  await page.getByRole("button", { name: "继续" }).click();
+  await expect(page.getByRole("radio", { name: /新建空白 Codex/ })).toBeVisible();
+  await page.getByRole("radio", { name: /Already managed session/ }).check();
+  await page.getByRole("button", { name: "打开 Codex" }).click();
+  await expect(page.getByRole("main").getByText("Beta approvals", { exact: true })).toBeVisible();
+
+  const after = await fixture.state();
+  expect(lastRequest(after, "listSessionCandidates").payload.cwd).toBe("/work/projects/managed");
+  expect(after.requests.filter((request) => request.operation === "importSession")).toHaveLength(before.requests.filter((request) => request.operation === "importSession").length);
+  expect(after.requests.filter((request) => request.operation === "createCodex")).toHaveLength(before.requests.filter((request) => request.operation === "createCodex").length);
+});
+
+test("confirms a missing typed directory before creating it exactly once", async ({ page }) => {
+  const before = await fixture.state();
+  const beforeCreates = before.requests.filter((request) => request.operation === "createCodex").length;
+  await enterProjectPath(page, "/home/test/123");
+  await page.getByRole("button", { name: "继续" }).click();
+  await expect(page.getByRole("heading", { name: "创建这个目录？" })).toBeVisible();
+  await expect(page.getByRole("dialog").getByText("/home/test/123", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "取消" }).click();
+  await expect(page.getByLabel("手工输入项目目录")).toHaveValue("/home/test/123");
+  expect((await fixture.state()).requests.filter((request) => request.operation === "createCodex")).toHaveLength(beforeCreates);
+
+  await page.getByRole("button", { name: "继续" }).click();
+  await page.getByLabel("标题（可选）").fill("Created missing path");
+  await page.getByRole("button", { name: "创建目录并打开" }).click();
+  await expect(page.getByRole("main").getByText("Created missing path", { exact: true })).toBeVisible();
+
+  const after = await fixture.state();
+  expect(after.requests.filter((request) => request.operation === "createCodex")).toHaveLength(beforeCreates + 1);
+  expect(lastRequest(after, "createCodex").payload).toEqual({ cwd: "/home/test/123", title: "Created missing path", createDirectoryIfMissing: true });
+});
+
+test("shows an ordinary directory error without offering missing-directory creation", async ({ page }) => {
+  const before = await fixture.state();
+  await enterProjectPath(page, "/work/forbidden");
+  await page.getByRole("button", { name: "继续" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "directory is not accessible: /work/forbidden" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "创建这个目录？" })).toHaveCount(0);
+  expect((await fixture.state()).requests.filter((request) => request.operation === "createCodex")).toHaveLength(before.requests.filter((request) => request.operation === "createCodex").length);
+});
+
+test("keeps project files honest and task context including filtered warnings usable", async ({ page }) => {
+  const panel = page.locator(".context-panel");
+  await expect(panel.getByRole("tab", { name: "项目文件" })).toBeVisible();
+  await expect(panel.getByRole("tab", { name: "任务上下文" })).toHaveAttribute("aria-selected", "true");
+  await panel.getByRole("tab", { name: "项目文件" }).click();
+  await expect(panel.getByText("/work/alpha", { exact: true })).toBeVisible();
+  await expect(panel.getByText("当前 Host 协议尚未提供文件列表和文件读取接口。", { exact: true })).toBeVisible();
+  await expect(panel.locator(".context-files")).toHaveCount(0);
+
+  await panel.getByRole("tab", { name: "任务上下文" }).click();
+  await expect(panel.getByRole("heading", { name: "工作目录" })).toBeVisible();
+  await fixture.admin("emit-warning-noise");
+  await expect(panel.getByText("Runtime restarted while processing the turn", { exact: false })).toHaveCount(1);
+  await expect(panel.getByText("mcpServer/startupStatus/updated", { exact: false })).toHaveCount(0);
+});
+
+test("allows the first message while a newly created app-server thread has no materialized history", async ({ page }) => {
+  await enterProjectPath(page, "/work/first-message");
+  await page.getByRole("button", { name: "继续" }).click();
+  await page.getByLabel("标题（可选）").fill("Unmaterialized thread");
+  await page.getByRole("button", { name: "新建并打开" }).click();
+  await expect(page.getByRole("main").getByText("Unmaterialized thread", { exact: true })).toBeVisible();
+  await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "listHistory" && request.payload.codexId === "codex-created").length).toBeGreaterThan(0);
+  await page.waitForTimeout(100);
+  await expect(page.getByRole("alert").filter({ hasText: "历史记录加载失败" })).toHaveCount(0);
+  await expect(page.getByLabel("任务内容")).toBeEnabled();
+
+  await page.getByLabel("任务内容").fill("First materializing message");
+  await page.getByRole("button", { name: "发送" }).click();
+  await expect(page.getByText("The new thread is now materialized.", { exact: true })).toBeVisible();
+  await expect(page.getByText("First materializing message", { exact: true })).toBeVisible();
+  await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "listHistory" && request.payload.codexId === "codex-created").length).toBeGreaterThan(1);
+});
+
+test("still exposes unrelated ListHistory failures", async ({ page }) => {
+  await page.getByText("Beta approvals", { exact: true }).click();
+  await expect(page.getByRole("main").getByText("Beta approvals", { exact: true })).toBeVisible();
+  await fixture.admin("history-error?codexId=codex-alpha&message=ordinary%20history%20failure");
+  await page.getByText("Alpha workspace", { exact: true }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "历史记录加载失败：ordinary history failure" })).toBeVisible();
+});
+
+test("filters known noisy app-server warnings while preserving and deduplicating actionable warnings", async ({ page }) => {
+  await fixture.admin("emit-warning-noise");
+  const reminders = page.locator(".context-panel");
+
+  await expect(reminders.getByText("unmapped app-server event item/custom/updated", { exact: false })).toHaveCount(1);
+  await expect(reminders.getByText("Runtime restarted while processing the turn", { exact: false })).toHaveCount(1);
+  await expect(reminders.getByText("mcpServer/startupStatus/updated", { exact: false })).toHaveCount(0);
+  await expect(reminders.getByText("thread/goal/cleared", { exact: false })).toHaveCount(0);
+  await expect(reminders.getByText(`{"server":"demo","status":"ready"}`, { exact: false })).toHaveCount(0);
+  await expect(reminders.getByText(`{"threadId":"thread-codex-alpha"}`, { exact: false })).toHaveCount(0);
 });
 
 test("renders approvals from allowed decisions and submits every structured multi-question answer", async ({ page }) => {
@@ -100,16 +464,76 @@ test("applies all eight event variants, exposes live warning/completeness, and i
   await expect(page.getByText("Streaming answer complete")).toBeVisible();
   await expect(page.getByText("Live output was truncated")).toBeVisible();
   await expect(page.getByRole("main").locator(".completeness-notice").filter({ hasText: "live output clipped" }).first()).toBeVisible();
-  await expect(page.getByRole("button", { name: /停止/ })).toBeVisible();
+  const composerStop = page.locator(".composer").getByRole("button", { name: /停止/ });
+  await expect(composerStop).toBeVisible();
   await fixture.admin("fail-next?operation=interruptTurn");
-  await page.getByRole("button", { name: /停止/ }).click();
+  await composerStop.click();
   await expect(page.getByRole("alert").filter({ hasText: "停止失败：fixture rejected interruptTurn" })).toBeVisible();
-  await page.getByRole("button", { name: /停止/ }).click();
+  await composerStop.click();
   await expect(page.getByLabel("任务内容")).toBeEnabled();
 
   const state = await fixture.state();
   expect(lastRequest(state, "startTurn").payload.input).toEqual([{ text: { text: "Stream a complete event sequence" } }]);
   expect(lastRequest(state, "interruptTurn").payload).toMatchObject({ codexId: "codex-alpha", turnId: "turn-live" });
+});
+
+test("compacts completed process steps without hiding exceptional work and uses the Composer as the running stop control", async ({ page }) => {
+  await page.getByLabel("任务内容").fill("Process presentation fixture");
+  await page.getByRole("button", { name: "发送" }).click();
+  const processCard = page.locator(".activity-card").filter({ hasText: "process-1" });
+  await expect(processCard).toBeVisible();
+  const first = page.getByRole("button", { name: /bash -lc echo process-1/ });
+  const middleTool = page.getByRole("button", { name: /process_tool_2/ });
+  const middleCommand = page.getByRole("button", { name: /bash -lc echo process-3/ });
+  const middleToolFour = page.getByRole("button", { name: /process_tool_4/ });
+  const last = page.getByRole("button", { name: /bash -lc echo process-5/ });
+  const running = page.getByRole("button", { name: /bash -lc echo still-running/ });
+  const failed = page.getByRole("button", { name: /failed_process_tool/ });
+  const finalHeading = page.getByRole("heading", { name: "Final process answer" });
+
+  await expect(first).toBeVisible();
+  await expect(last).toBeVisible();
+  await expect(first).toHaveAttribute("aria-expanded", "false");
+  await expect(last).toHaveAttribute("aria-expanded", "false");
+  await expect(middleTool).toBeHidden();
+  await expect(middleCommand).toBeHidden();
+  await expect(middleToolFour).toBeHidden();
+  const folded = page.getByRole("button", { name: /已折叠\s*3\s*个步骤/ });
+  await expect(folded).toBeVisible();
+  await expect(running).toHaveAttribute("aria-expanded", "true");
+  await expect(failed).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByText("running output remains visible", { exact: true })).toBeVisible();
+  await expect(page.getByText("failed tool diagnostic", { exact: true })).toBeVisible();
+
+  const fileCard = page.locator(".file-activity").filter({ hasText: "src/process-demo.js" });
+  await expect(fileCard).toBeVisible();
+  await expect(page.getByText("src/process-demo.js", { exact: true })).toBeVisible();
+  await expect(page.getByText("@@ process demo @@", { exact: false })).toBeHidden();
+  const diffToggle = fileCard.getByRole("button", { name: /文件差异/ });
+  await expect(diffToggle).toHaveAttribute("aria-expanded", "false");
+  await diffToggle.click();
+  await expect(page.getByText("@@ process demo @@", { exact: false })).toBeVisible();
+
+  await expect(finalHeading).toBeVisible();
+  await expect(page.getByRole("link", { name: "details" })).toHaveAttribute("href", "https://example.com/process");
+  const [processBox, finalBox] = await Promise.all([processCard.boundingBox(), finalHeading.boundingBox()]);
+  expect(finalBox.y).toBeGreaterThan(processBox.y + processBox.height - 4);
+  await folded.click();
+  await expect(middleTool).toBeVisible();
+  await expect(middleCommand).toBeVisible();
+  await expect(middleToolFour).toBeVisible();
+  await expect(middleTool).toHaveAttribute("aria-expanded", "false");
+  await expect(middleCommand).toHaveAttribute("aria-expanded", "false");
+  await expect(finalHeading).toBeVisible();
+
+  const composer = page.locator(".composer");
+  const stop = composer.getByRole("button", { name: /停止/ });
+  await expect(stop).toBeVisible();
+  await stop.click();
+  await expect.poll(async () => lastRequest(await fixture.state(), "interruptTurn")?.payload?.turnId).toBe("turn-process");
+  await expect(composer.getByRole("button", { name: "发送" })).toBeVisible();
+  await expect(page.getByLabel("任务内容")).toBeEnabled();
+  await expect(fileCard).toBeVisible();
 });
 
 test("keeps the draft and replays events produced during a transient disconnect through RESUMED", async ({ page }) => {
@@ -124,6 +548,39 @@ test("keeps the draft and replays events produced during a transient disconnect 
   await expect(page.getByText("Offline event was replayed")).toBeVisible();
   const state = await fixture.state();
   expect(state.watchLog, JSON.stringify(state.watchLog)).toContainEqual(expect.objectContaining({ codexId: "codex-alpha", mode: "WATCH_MODE_RESUMED", afterEventSeq: "0", replayedEvents: 1 }));
+});
+
+test("retains a terminal live turn throughout delayed history reconciliation and deduplicates the returned turn", async ({ page }) => {
+  await startHistoryHandoff(page, "include", 1200);
+  for (let sample = 0; sample < 8; sample += 1) {
+    await expectRetainedTerminalTurn(page);
+    await page.waitForTimeout(50);
+  }
+  await expect(page.getByText("Final agent message from thin history", { exact: true })).toBeVisible();
+  await expectRetainedTerminalTurn(page, { historyFinal: true });
+
+  const beforeSecondState = await fixture.state();
+  const beforeSecond = beforeSecondState.requests.filter((request) => request.operation === "listHistory" && request.payload.codexId === "codex-alpha").length;
+  const beforeSecondReply = beforeSecondState.historyReplies?.["codex-alpha"] || 0;
+  await page.getByRole("navigation", { name: "Codex 会话" }).getByText("Beta approvals", { exact: true }).click();
+  await expect(page.getByRole("main").getByText("Beta approvals", { exact: true })).toBeVisible();
+  await page.getByRole("navigation", { name: "Codex 会话" }).getByText("Alpha workspace", { exact: true }).click();
+  await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "listHistory" && request.payload.codexId === "codex-alpha").length).toBeGreaterThan(beforeSecond);
+  await expect.poll(async () => (await fixture.state()).historyReplies?.["codex-alpha"] || 0).toBeGreaterThan(beforeSecondReply);
+  await expectRetainedTerminalTurn(page, { historyFinal: true });
+});
+
+test("retains a terminal live turn when refreshed history temporarily omits it", async ({ page }) => {
+  await startHistoryHandoff(page, "omit", 250);
+  await page.waitForTimeout(400);
+  await expectRetainedTerminalTurn(page, { historyFinal: false });
+  await expect(page.getByRole("alert").filter({ hasText: "历史记录加载失败" })).toHaveCount(0);
+});
+
+test("retains a terminal live turn when refreshed history fails", async ({ page }) => {
+  await startHistoryHandoff(page, "error", 250);
+  await expect(page.getByRole("alert").filter({ hasText: "历史记录加载失败：fixture history handoff failed" })).toBeVisible();
+  await expectRetainedTerminalTurn(page, { historyFinal: false });
 });
 
 test("keeps approval and user-input requests actionable when their RPCs fail visibly", async ({ page }) => {
@@ -157,9 +614,7 @@ test("uses RESET after Host restart and recovers from a malformed frame", async 
 
 test("shows an RPC error in its owning dialog without corrupting the connected workspace", async ({ page }) => {
   await fixture.admin("fail-next?operation=listDirectories");
-  await page.getByRole("button", { name: "新建 Codex" }).click();
-  await page.getByLabel("工作目录").fill("/work");
-  await page.getByRole("button", { name: "浏览" }).click();
+  await openProject(page);
   await expect(page.getByText("fixture rejected listDirectories")).toBeVisible();
   await expect(page.getByText("Browser Fake Host")).toBeVisible();
 });

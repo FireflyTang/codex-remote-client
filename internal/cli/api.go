@@ -3,7 +3,7 @@ package cli
 import (
 	"context"
 
-	remotev1 "github.com/FireflyTang/codex-remote-client/protocol/gen/go/codex/remote/v1"
+	remotev1 "github.com/FireflyTang/codex-remote-protocol/gen/go/codex/remote/v1"
 )
 
 // Client is deliberately narrow so command parsing and presentation stay

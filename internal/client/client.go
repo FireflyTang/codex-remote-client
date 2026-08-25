@@ -7,13 +7,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
-	"github.com/coder/websocket"
 	"github.com/FireflyTang/codex-remote-client/internal/state"
 	"github.com/FireflyTang/codex-remote-client/internal/transport"
 	remotev1 "github.com/FireflyTang/codex-remote-protocol/gen/go/codex/remote/v1"
+	"github.com/coder/websocket"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -83,16 +84,17 @@ type Client struct {
 	cfg   Config
 	state *state.Store
 
-	lifecycleMu sync.Mutex
-	mu          sync.RWMutex
-	run         *connectionRun
-	hello       *remotev1.ServerHello
-	status      ConnectionState
-	lastErr     error
-	pending     map[string]*pendingCall
-	pingWait    map[uint64]chan *remotev1.Pong
-	retired     map[string]*remotev1.Request
-	retiredFIFO []string
+	lifecycleMu        sync.Mutex
+	mu                 sync.RWMutex
+	run                *connectionRun
+	hello              *remotev1.ServerHello
+	status             ConnectionState
+	lastErr            error
+	pending            map[string]*pendingCall
+	pingWait           map[uint64]chan *remotev1.Pong
+	retired            map[string]*remotev1.Request
+	retiredFIFO        []string
+	foregroundCodexIDs []string
 
 	writeMu sync.Mutex
 	events  chan *remotev1.Event
@@ -199,7 +201,7 @@ func (c *Client) handshake(ctx context.Context, conn transport.Connection) (*rem
 	hello := &remotev1.ClientHello{
 		ClientId: c.cfg.ClientID, ClientRunId: c.cfg.ClientRunID,
 		ClientName: c.cfg.ClientName, ClientVersion: c.cfg.ClientVersion,
-		ProtocolVersion: &remotev1.ProtocolVersion{Major: 1, Minor: 0},
+		ProtocolVersion: &remotev1.ProtocolVersion{Major: 1, Minor: 1, Patch: 2},
 	}
 	if err := writeRaw(ctx, conn, &remotev1.Frame{Payload: &remotev1.Frame_ClientHello{ClientHello: hello}}, 0); err != nil {
 		return nil, fmt.Errorf("send ClientHello: %w", err)
@@ -222,14 +224,17 @@ func (c *Client) handshake(ctx context.Context, conn transport.Connection) (*rem
 	if server == nil || server.ConnectionId == "" || server.HostId == "" || server.HostRunId == "" || server.ProtocolVersion == nil || server.Runtime == nil || server.Capabilities == nil {
 		return nil, fmt.Errorf("%w: first Host frame is not a complete ServerHello", ErrProtocol)
 	}
-	if server.ProtocolVersion.Major != 1 || server.ProtocolVersion.Minor != 0 {
-		return nil, fmt.Errorf("%w: Host protocol is %d.%d, require 1.0", ErrProtocol, server.ProtocolVersion.Major, server.ProtocolVersion.Minor)
+	if server.ProtocolVersion.Major != 1 || server.ProtocolVersion.Minor != 1 || server.ProtocolVersion.Patch != 2 {
+		return nil, fmt.Errorf("%w: Host protocol is %d.%d.%d, require 1.1.2", ErrProtocol, server.ProtocolVersion.Major, server.ProtocolVersion.Minor, server.ProtocolVersion.Patch)
 	}
 	if server.HeartbeatIntervalMs == 0 || server.ConnectionTimeoutMs == 0 || server.MaxFrameBytes == 0 {
 		return nil, fmt.Errorf("%w: ServerHello timing and frame limits must be nonzero", ErrProtocol)
 	}
 	if server.ConnectionTimeoutMs <= server.HeartbeatIntervalMs {
 		return nil, fmt.Errorf("%w: connection_timeout_ms must exceed heartbeat_interval_ms", ErrProtocol)
+	}
+	if workspace := server.Capabilities.GetWorkspace(); workspace != nil && (workspace.GetMaxTextFileBytes() == 0 || workspace.GetMaxInlineUploadBytes() == 0 || workspace.GetMaxInlineDownloadBytes() == 0 || workspace.GetMaxArchiveExpandedBytes() == 0 || workspace.GetMaxArchiveEntryCount() == 0) {
+		return nil, fmt.Errorf("%w: workspace capability limits must all be nonzero", ErrProtocol)
 	}
 	return proto.Clone(server).(*remotev1.ServerHello), nil
 }
@@ -306,7 +311,7 @@ func (c *Client) readLoop(run *connectionRun, hello *remotev1.ServerHello) {
 				c.failProtocol(run, "Host sent empty Ping")
 				return
 			}
-			pong := &remotev1.Pong{Nonce: body.Ping.Nonce, PingSentAtUnixMs: body.Ping.SentAtUnixMs, PongSentAtUnixMs: time.Now().UnixMilli()}
+			pong := &remotev1.Pong{Nonce: body.Ping.Nonce, PingSentAtUnixMs: body.Ping.SentAtUnixMs, PongSentAtUnixMs: time.Now().UnixMilli(), ForegroundCodexIds: c.ForegroundCodexIDs()}
 			if err := c.writeFrame(run, &remotev1.Frame{Payload: &remotev1.Frame_Pong{Pong: pong}}); err != nil {
 				c.finishRun(run, fmt.Errorf("send Pong: %w", err))
 				return
@@ -380,14 +385,20 @@ func (c *Client) receiveResponse(run *connectionRun, resp *remotev1.Response, ho
 
 func (c *Client) applyEvent(run *connectionRun, event *remotev1.Event, hostRunID string) (*remotev1.Event, bool, error) {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
 	if c.run != run || c.status != ConnectionConnected || run.ctx.Err() != nil {
+		c.mu.RUnlock()
 		return nil, false, nil
 	}
 	if err := c.state.Apply(event, hostRunID); err != nil {
+		c.mu.RUnlock()
 		return nil, true, err
 	}
-	return proto.Clone(event).(*remotev1.Event), true, nil
+	cloned := proto.Clone(event).(*remotev1.Event)
+	c.mu.RUnlock()
+	if event.GetCodexForgotten() != nil {
+		c.removeForegroundCodexID(event.GetCodexId())
+	}
+	return cloned, true, nil
 }
 
 func (c *Client) applyResponseState(req *remotev1.Request, resp *remotev1.Response, hostRunID string) error {
@@ -418,8 +429,48 @@ func (c *Client) applyResponseState(req *remotev1.Request, resp *remotev1.Respon
 			return fmt.Errorf("%w: UnwatchCodex response has a different codex_id", ErrProtocol)
 		}
 		c.state.Unwatch(body.UnwatchCodex.CodexId)
+	case *remotev1.Request_UnmanageCodex:
+		if body.UnmanageCodex == nil || resp.GetUnmanageCodex().GetCodex().GetCodexId() != body.UnmanageCodex.GetCodexId() {
+			return responseAssociationMismatch("UnmanageCodex")
+		}
+	case *remotev1.Request_RenameCodex:
+		if body.RenameCodex == nil || resp.GetRenameCodex().GetCodex().GetCodexId() != body.RenameCodex.GetCodexId() || resp.GetRenameCodex().GetCodex().GetTitle() != body.RenameCodex.GetTitle() {
+			return responseAssociationMismatch("RenameCodex")
+		}
+	case *remotev1.Request_ForgetCodex:
+		if body.ForgetCodex == nil || resp.GetForgetCodex().GetCodexId() != body.ForgetCodex.GetCodexId() {
+			return responseAssociationMismatch("ForgetCodex")
+		}
+	case *remotev1.Request_GetWorkspace:
+		if body.GetWorkspace == nil || resp.GetGetWorkspace().GetCodexId() != body.GetWorkspace.GetCodexId() {
+			return responseAssociationMismatch("GetWorkspace")
+		}
+	case *remotev1.Request_ListWorkspaceEntries:
+		if body.ListWorkspaceEntries == nil || resp.GetListWorkspaceEntries().GetCodexId() != body.ListWorkspaceEntries.GetCodexId() || resp.GetListWorkspaceEntries().GetRelativeDirectory() != body.ListWorkspaceEntries.GetRelativeDirectory() {
+			return responseAssociationMismatch("ListWorkspaceEntries")
+		}
+	case *remotev1.Request_ReadWorkspaceTextFile:
+		if body.ReadWorkspaceTextFile == nil || resp.GetReadWorkspaceTextFile().GetEntry().GetRelativePath() != body.ReadWorkspaceTextFile.GetRelativePath() {
+			return responseAssociationMismatch("ReadWorkspaceTextFile")
+		}
+	case *remotev1.Request_WriteWorkspaceTextFile:
+		if body.WriteWorkspaceTextFile == nil || resp.GetWriteWorkspaceTextFile().GetEntry().GetRelativePath() != body.WriteWorkspaceTextFile.GetRelativePath() {
+			return responseAssociationMismatch("WriteWorkspaceTextFile")
+		}
+	case *remotev1.Request_UploadWorkspaceEntry:
+		if body.UploadWorkspaceEntry == nil || resp.GetUploadWorkspaceEntry().GetEntry().GetRelativePath() != body.UploadWorkspaceEntry.GetDestinationPath() {
+			return responseAssociationMismatch("UploadWorkspaceEntry")
+		}
+	case *remotev1.Request_DownloadWorkspaceEntry:
+		if body.DownloadWorkspaceEntry == nil || resp.GetDownloadWorkspaceEntry().GetEntry().GetRelativePath() != body.DownloadWorkspaceEntry.GetRelativePath() {
+			return responseAssociationMismatch("DownloadWorkspaceEntry")
+		}
 	}
 	return nil
+}
+
+func responseAssociationMismatch(operation string) error {
+	return fmt.Errorf("%w: %s response does not match request Codex or workspace path", ErrProtocol, operation)
 }
 
 func responseMatches(req *remotev1.Request, resp *remotev1.Response) bool {
@@ -453,6 +504,24 @@ func responseMatches(req *remotev1.Request, resp *remotev1.Response) bool {
 		return resp.GetRespondApproval() != nil
 	case *remotev1.Request_RespondUserInput:
 		return resp.GetRespondUserInput() != nil
+	case *remotev1.Request_UnmanageCodex:
+		return resp.GetUnmanageCodex() != nil
+	case *remotev1.Request_RenameCodex:
+		return resp.GetRenameCodex() != nil
+	case *remotev1.Request_ForgetCodex:
+		return resp.GetForgetCodex() != nil
+	case *remotev1.Request_GetWorkspace:
+		return resp.GetGetWorkspace() != nil
+	case *remotev1.Request_ListWorkspaceEntries:
+		return resp.GetListWorkspaceEntries() != nil
+	case *remotev1.Request_ReadWorkspaceTextFile:
+		return resp.GetReadWorkspaceTextFile() != nil
+	case *remotev1.Request_WriteWorkspaceTextFile:
+		return resp.GetWriteWorkspaceTextFile() != nil
+	case *remotev1.Request_UploadWorkspaceEntry:
+		return resp.GetUploadWorkspaceEntry() != nil
+	case *remotev1.Request_DownloadWorkspaceEntry:
+		return resp.GetDownloadWorkspaceEntry() != nil
 	default:
 		return false
 	}
@@ -706,6 +775,46 @@ func (c *Client) ServerHello() *remotev1.ServerHello {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return cloneHello(c.hello)
+}
+
+// SetForegroundCodexIDs supplies the Codexes currently visible to the user.
+// The next automatic Pong renews leases only for these known managed Codexes.
+func (c *Client) SetForegroundCodexIDs(ids []string) {
+	unique := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			unique[id] = struct{}{}
+		}
+	}
+	ordered := make([]string, 0, len(unique))
+	for id := range unique {
+		ordered = append(ordered, id)
+	}
+	sort.Strings(ordered)
+	c.mu.Lock()
+	c.foregroundCodexIDs = ordered
+	c.mu.Unlock()
+}
+
+func (c *Client) removeForegroundCodexID(id string) {
+	if id == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	filtered := c.foregroundCodexIDs[:0]
+	for _, current := range c.foregroundCodexIDs {
+		if current != id {
+			filtered = append(filtered, current)
+		}
+	}
+	c.foregroundCodexIDs = filtered
+}
+
+func (c *Client) ForegroundCodexIDs() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return append([]string(nil), c.foregroundCodexIDs...)
 }
 
 func (c *Client) Status() (ConnectionState, error) {

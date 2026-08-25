@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { CaretLeft, CaretRight, ChatsCircle, FolderOpen, PaperPlaneRight, Plus, SignOut, StopCircle, TerminalWindow, WifiHigh, WifiSlash } from "@phosphor-icons/react";
 import ContextPanel, { CompletenessNotice } from "./components/ContextPanel.jsx";
-import { OpenProjectDialog } from "./components/Dialogs.jsx";
+import { LifecycleDialog, OpenProjectDialog } from "./components/Dialogs.jsx";
 import { PendingRequests } from "./components/Requests.jsx";
 import SessionRail from "./components/SessionRail.jsx";
 import { Timeline } from "./components/Timeline.jsx";
@@ -36,8 +36,34 @@ export function toggleMobilePanel(current, requested) {
   return current === requested ? "" : requested;
 }
 
+export function renewForegroundLease(controller, codexIds) {
+  try {
+    return Promise.resolve(controller.setForegroundCodexIds?.(codexIds)).catch(() => {});
+  } catch {
+    return Promise.resolve();
+  }
+}
+
 export function projectDialogReturnTarget({ isMobile, mobilePanel, source, mobileTrigger }) {
   return isMobile && mobilePanel ? mobileTrigger : source || mobileTrigger || null;
+}
+
+export function classifyWorkspaceLink(href, cwd, pageHref = globalThis.location?.href || "http://localhost/") {
+  try {
+    const url = new URL(href, pageHref); const decoded = decodeURIComponent(url.pathname);
+    const segments = decoded.split("/").filter(Boolean);
+    if (segments.some((part) => part === "." || part === "..")) return "outside";
+    const root = String(cwd || "").replace(/\/+$/, "");
+    if (root && (decoded === root || decoded.startsWith(`${root}/`))) return "workspace";
+    const current = new URL(pageHref);
+    if (url.protocol === "file:" || href.startsWith("/") || url.origin === current.origin) return "outside";
+  } catch { return "external"; }
+  return "external";
+}
+
+export function workspaceRelativePath(href, cwd, pageHref) {
+  const pathname = decodeURIComponent(new URL(href, pageHref || globalThis.location?.href || "http://localhost/").pathname);
+  return pathname.slice(String(cwd).replace(/\/+$/, "").length).replace(/^\/+/, "");
 }
 
 export function TailnetStatus({ connection, onLogin }) {
@@ -88,6 +114,8 @@ export default function App({ controller }) {
   const mobileProjectTriggerRef = useRef(null); const dialogRestoreRef = useRef(null);
   const sessionsCloseRef = useRef(null); const contextCloseRef = useRef(null);
   const [stopBusy, setStopBusy] = useState(false); const [stopError, setStopError] = useState("");
+  const [lifecycle, setLifecycle] = useState(null); const [lifecycleBusyId, setLifecycleBusyId] = useState(""); const [lifecycleBusyAction, setLifecycleBusyAction] = useState(""); const [lifecycleError, setLifecycleError] = useState(""); const [lifecycleErrorId, setLifecycleErrorId] = useState(""); const [lifecycleErrorAction, setLifecycleErrorAction] = useState(""); const [lifecycleRefreshError, setLifecycleRefreshError] = useState("");
+  const [workspaceLinkPath, setWorkspaceLinkPath] = useState(""); const [workspaceLinkError, setWorkspaceLinkError] = useState("");
   const connection = state.connection || {}; const connected = connectedStatus(connection.status);
   const codexes = state.codexes || []; const selectedId = state.selectedCodexId;
   const codex = codexes.find((item) => (item.codexId || item.codex_id) === selectedId);
@@ -97,6 +125,7 @@ export default function App({ controller }) {
   const requests = view?.pendingRequests || view?.pending_requests || [];
   useEffect(() => { if (connected && !codexes.length) controller.refreshCodexes().catch?.(() => {}); }, [connected]);
   useEffect(() => { if (!selectedId) return; controller.watchCodex(selectedId).catch?.(() => {}); controller.refreshHistory(selectedId).catch?.(() => {}); return () => { const latest = controller.getState().codexes?.find((item) => (item.codexId || item.codex_id) === selectedId); if (!liveCodexStatus(latest?.status)) controller.unwatchCodex(selectedId).catch?.(() => {}); }; }, [selectedId]);
+  useEffect(() => { renewForegroundLease(controller, selectedId ? [selectedId] : []); }, [controller, selectedId]);
   useEffect(() => { setStopBusy(false); setStopError(""); }, [selectedId, activeTurn?.turnId, activeTurn?.turn_id]);
   useEffect(() => { try { localStorage.setItem("codexRemote.layout.leftCollapsed", String(leftCollapsed)); } catch {} }, [leftCollapsed]);
   useEffect(() => { try { localStorage.setItem("codexRemote.layout.rightCollapsed", String(rightCollapsed)); } catch {} }, [rightCollapsed]);
@@ -126,6 +155,15 @@ export default function App({ controller }) {
   }, [controller]);
   if (!connected && (tail(connection.status) === "disconnected" || !codexes.length)) return <ConnectionScreen connection={connection} controller={controller} />;
   const stop = async () => { if (stopBusy) return; setStopBusy(true); setStopError(""); try { await controller.interruptTurn(selectedId, activeTurn?.turnId || activeTurn?.turn_id); } catch (reason) { setStopError(reason?.message || String(reason)); } finally { setStopBusy(false); } };
+  const openLifecycle = (action, target) => { setLifecycleError(""); setLifecycleErrorId(""); setLifecycleErrorAction(""); setLifecycle({ action, target }); };
+  const openWorkspaceLink = async (href) => {
+    const kind = classifyWorkspaceLink(href, codex?.cwd); const absolute = (() => { try { return decodeURIComponent(new URL(href, globalThis.location?.href || "http://localhost/").pathname); } catch { return href; } })();
+    if (kind !== "workspace") { setWorkspaceLinkError(absolute); return; }
+    const relativePath = workspaceRelativePath(href, codex.cwd); setWorkspaceLinkError("");
+    setWorkspaceLinkPath(relativePath);
+  };
+  const copyWorkspaceLinkError = () => { if (workspaceLinkError) globalThis.navigator?.clipboard?.writeText?.(workspaceLinkError).catch?.(() => {}); };
+  const runLifecycle = async (action, operation) => { const codexId = lifecycle?.target?.codexId || lifecycle?.target?.codex_id; if (!codexId || lifecycleBusyId) return; setLifecycleBusyId(codexId); setLifecycleBusyAction(action); setLifecycleError(""); setLifecycleErrorId(""); setLifecycleErrorAction(""); setLifecycleRefreshError(""); try { await operation(codexId); setLifecycle(null); controller.refreshCodexes().catch((reason) => setLifecycleRefreshError(reason?.message || String(reason))); } catch (reason) { setLifecycleErrorId(codexId); setLifecycleErrorAction(action); setLifecycleError(reason?.message || String(reason)); } finally { setLifecycleBusyId(""); setLifecycleBusyAction(""); } };
   const toggleMobile = (panel, trigger) => { mobileRestoreRef.current = trigger; setMobilePanel((value) => toggleMobilePanel(value, panel)); };
   const openProject = (event) => {
     dialogRestoreRef.current = projectDialogReturnTarget({ isMobile, mobilePanel, source: event?.currentTarget, mobileTrigger: mobileProjectTriggerRef.current });
@@ -138,12 +176,13 @@ export default function App({ controller }) {
   const contextHidden = isMobile ? mobilePanel !== "context" : rightCollapsed;
   return <div className="app-shell">
     <nav className="mobile-toolrail" aria-label="移动端工具栏"><div className="mobile-toolrail-mark"><TerminalWindow size={23} weight="bold" /></div><button ref={sessionsTriggerRef} type="button" aria-label="打开会话栏" aria-controls="session-panel" aria-expanded={mobilePanel === "sessions"} onClick={(event) => toggleMobile("sessions", event.currentTarget)}><ChatsCircle size={23} /></button><button ref={mobileProjectTriggerRef} type="button" aria-label="打开项目" onClick={openProject}><Plus size={23} /></button><button ref={contextTriggerRef} type="button" aria-label="打开项目面板" aria-controls="context-panel" aria-expanded={mobilePanel === "context"} onClick={(event) => toggleMobile("context", event.currentTarget)}><FolderOpen size={23} /></button></nav>
-    <SessionRail codexes={codexes} selectedId={selectedId} collapsed={leftCollapsed} mobileOpen={mobilePanel === "sessions"} hidden={sessionsHidden} closeButtonRef={sessionsCloseRef} onSelect={selectCodex} onOpenProject={openProject} onMobileClose={() => setMobilePanel("")} />
+    <SessionRail codexes={codexes} selectedId={selectedId} collapsed={leftCollapsed} mobileOpen={mobilePanel === "sessions"} hidden={sessionsHidden} closeButtonRef={sessionsCloseRef} onSelect={selectCodex} onOpenProject={openProject} onMobileClose={() => setMobilePanel("")} onRename={(target) => openLifecycle("rename", target)} onArchive={(target) => openLifecycle("archive", target)} onForget={(target) => openLifecycle("forget", target)} busyId={lifecycleBusyId} busyAction={lifecycleBusyAction} error={lifecycleError} errorId={lifecycleErrorId} errorAction={lifecycleErrorAction} refreshError={lifecycleRefreshError} />
     <button className={`edge-toggle left-edge-toggle ${leftCollapsed ? "is-collapsed" : ""}`} type="button" aria-label={leftCollapsed ? "展开会话栏" : "收起会话栏"} aria-controls="session-panel" aria-expanded={!leftCollapsed} onClick={() => setLeftCollapsed((value) => !value)}>{leftCollapsed ? <CaretRight size={15} /> : <CaretLeft size={15} />}</button>
-    <main className="workspace" inert={isMobile && Boolean(mobilePanel)} aria-hidden={isMobile && Boolean(mobilePanel)}><TopBar connection={connection} codex={codex} onDisconnect={controller.disconnect} /><div className="conversation-scroll">{connection.error && <div className="connection-banner">连接不稳定，Host 上的任务仍会继续。<button type="button" onClick={() => controller.connect({ url: connection.url })}>重新连接</button></div>}<CompletenessNotice completeness={view?.completeness} /><Timeline history={history} activeTurn={activeTurn} onStop={stop} stopBusy={stopBusy} stopError={stopError} /><PendingRequests requests={requests} disabled={!connected} onApproval={actions.approval} onUserInput={actions.input} /></div><Composer controller={controller} codex={codex} draft={draft} connected={connected} activeTurn={activeTurn} onStop={stop} stopBusy={stopBusy} stopError={stopError} /></main>
+    <main className="workspace" inert={isMobile && Boolean(mobilePanel)} aria-hidden={isMobile && Boolean(mobilePanel)}><TopBar connection={connection} codex={codex} onDisconnect={controller.disconnect} /><div className="conversation-scroll">{connection.error && <div className="connection-banner">连接不稳定，Host 上的任务仍会继续。<button type="button" onClick={() => controller.connect({ url: connection.url })}>重新连接</button></div>}{workspaceLinkError && <div className="connection-banner workspace-link-error" role="alert">文件不在当前项目中：<code>{workspaceLinkError}</code><button type="button" onClick={copyWorkspaceLinkError}>复制路径</button></div>}<CompletenessNotice completeness={view?.completeness} /><Timeline history={history} activeTurn={activeTurn} onStop={stop} stopBusy={stopBusy} stopError={stopError} onWorkspaceLink={openWorkspaceLink} classifyLink={(href) => classifyWorkspaceLink(href, codex?.cwd)} /><PendingRequests requests={requests} disabled={!connected} onApproval={actions.approval} onUserInput={actions.input} /></div><Composer controller={controller} codex={codex} draft={draft} connected={connected} activeTurn={activeTurn} onStop={stop} stopBusy={stopBusy} stopError={stopError} /></main>
     <button className={`edge-toggle right-edge-toggle ${rightCollapsed ? "is-collapsed" : ""}`} type="button" aria-label={rightCollapsed ? "展开项目面板" : "收起项目面板"} aria-controls="context-panel" aria-expanded={!rightCollapsed} onClick={() => setRightCollapsed((value) => !value)}>{rightCollapsed ? <CaretLeft size={15} /> : <CaretRight size={15} />}</button>
-    <ContextPanel view={view} collapsed={rightCollapsed} mobileOpen={mobilePanel === "context"} hidden={contextHidden} closeButtonRef={contextCloseRef} onMobileClose={() => setMobilePanel("")} />
+    <ContextPanel view={view} workspace={state.workspaceByCodex?.[selectedId]} workspaceCapabilities={connection.serverHello?.capabilities?.workspace} controller={controller} collapsed={rightCollapsed} mobileOpen={mobilePanel === "context"} hidden={contextHidden} closeButtonRef={contextCloseRef} onMobileClose={() => setMobilePanel("")} requestedPath={workspaceLinkPath} onRequestedPathHandled={() => setWorkspaceLinkPath("")} />
     {mobilePanel && <button className="drawer-backdrop" type="button" aria-label="关闭移动面板" onClick={() => setMobilePanel("")} />}
     {dialog === "open-project" && <OpenProjectDialog controller={controller} onClose={() => setDialog("")} />}
+    {lifecycle && <LifecycleDialog action={lifecycle.action} codex={lifecycle.target} busy={Boolean(lifecycleBusyId)} error={lifecycleError} onClose={() => setLifecycle(null)} onRename={(title) => runLifecycle("rename", (codexId) => controller.renameCodex(codexId, title))} onArchive={() => runLifecycle("archive", (codexId) => controller.unmanageCodex(codexId))} onForget={() => runLifecycle("forget", (codexId) => controller.forgetCodex(codexId))} />}
   </div>;
 }

@@ -1,9 +1,18 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { browseDirectory, directoryNotFound, initialProjectDirectory, LAST_PROJECT_DIRECTORY_KEY, OpenProjectDialog, parentDirectory, performProjectAction, performRememberedProjectAction } from "./Dialogs.jsx";
+import { browseDirectory, directoryNotFound, initialProjectDirectory, LAST_PROJECT_DIRECTORY_KEY, LifecycleDialog, OpenProjectDialog, parentDirectory, performProjectAction, performRememberedProjectAction } from "./Dialogs.jsx";
 
 describe("Open project flow", () => {
+  it("makes sleep reversible and limits forgetting to an explicit warning dialog", () => {
+    const archived = renderToStaticMarkup(<LifecycleDialog action="archive" codex={{ title: "Demo" }} onClose={() => {}} />);
+    expect(archived).toContain("休眠 Codex");
+    expect(archived).toContain("发送新任务会自动唤醒");
+    const forgotten = renderToStaticMarkup(<LifecycleDialog action="forget" codex={{ title: "Demo" }} onClose={() => {}} />);
+    expect(forgotten).toContain("不会删除 native session 或工作目录");
+    expect(forgotten).toContain("新的 codex_id");
+    expect(forgotten).toContain("忘记记录");
+  });
   it("starts with the directory browser and keeps manual input secondary", () => {
     const html = renderToStaticMarkup(<OpenProjectDialog controller={{}} onClose={() => {}} />);
     expect(html).toContain("打开项目");

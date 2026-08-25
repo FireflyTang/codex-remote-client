@@ -85,7 +85,7 @@ func responseKind(t *testing.T, raw string) (string, map[string]any) {
 	if err := json.Unmarshal([]byte(raw), &response); err != nil {
 		t.Fatalf("decode response %q: %v", raw, err)
 	}
-	for _, key := range []string{"getHost", "listDirectories", "listSessionCandidates", "listCodexes", "createCodex", "importSession", "watchCodex", "unwatchCodex", "listHistory", "startTurn", "interruptTurn", "respondApproval", "respondUserInput", "error"} {
+	for _, key := range []string{"getHost", "listDirectories", "listSessionCandidates", "listCodexes", "createCodex", "importSession", "watchCodex", "unwatchCodex", "listHistory", "startTurn", "interruptTurn", "respondApproval", "respondUserInput", "unmanageCodex", "renameCodex", "forgetCodex", "getWorkspace", "listWorkspaceEntries", "readWorkspaceTextFile", "writeWorkspaceTextFile", "uploadWorkspaceEntry", "downloadWorkspaceEntry", "error"} {
 		if _, ok := response[key]; ok {
 			return key, response
 		}
@@ -193,6 +193,15 @@ func TestTypedCommandMatrixJSON(t *testing.T) {
 		{"interrupt-turn", []string{"--codex-id", "codex-1", "--turn-id", "turn-live"}, "interruptTurn"},
 		{"respond-approval", []string{"--codex-id", "codex-1", "--approval-id", "approval-1", "--decision", "allow"}, "respondApproval"},
 		{"respond-user-input", []string{"--codex-id", "codex-1", "--request-id", "input-1", "--answers-json", answers}, "respondUserInput"},
+		{"unmanage-codex", []string{"--codex-id", "codex-1"}, "unmanageCodex"},
+		{"rename-codex", []string{"--codex-id", "codex-1", "--title", "Renamed fixture"}, "renameCodex"},
+		{"forget-codex", []string{"--codex-id", "codex-1"}, "forgetCodex"},
+		{"get-workspace", []string{"--codex-id", "codex-1"}, "getWorkspace"},
+		{"list-workspace-entries", []string{"--codex-id", "codex-1"}, "listWorkspaceEntries"},
+		{"read-workspace-text-file", []string{"--codex-id", "codex-1", "--path", "README.md"}, "readWorkspaceTextFile"},
+		{"write-workspace-text-file", []string{"--codex-id", "codex-1", "--path", "notes.txt", "--text", "hello", "--expected-quiescence-token", "q-1"}, "writeWorkspaceTextFile"},
+		{"upload-workspace-entry", []string{"--codex-id", "codex-1", "--destination", "upload.txt", "--content-file", answers, "--expected-quiescence-token", "q-1"}, "uploadWorkspaceEntry"},
+		{"download-workspace-entry", []string{"--codex-id", "codex-1", "--path", "README.md"}, "downloadWorkspaceEntry"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.command, func(t *testing.T) {
@@ -203,6 +212,58 @@ func TestTypedCommandMatrixJSON(t *testing.T) {
 				t.Fatalf("result kind=%q, want %q: %s", kind, tt.kind, result.stdout)
 			}
 		})
+	}
+}
+
+func TestDownloadWorkspaceEntryOutputFileUsesExactBinaryBytes(t *testing.T) {
+	resetFixture(t)
+	output := filepath.Join(t.TempDir(), "download.bin")
+	result := run(t, true, "download-workspace-entry", "--codex-id", "codex-1", "--path", "README.md", "--output-file", output)
+	requireSuccess(t, result)
+	kind, response := responseKind(t, result.stdout)
+	if kind != "downloadWorkspaceEntry" || response["requestId"] == "" {
+		t.Fatalf("--json output must remain the terminal download response: %s", result.stdout)
+	}
+	data, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte{0x00, 0xff, 0x80, 0x41}
+	if !bytes.Equal(data, want) {
+		t.Fatalf("downloaded bytes=%x, want %x", data, want)
+	}
+	info, err := os.Stat(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("output mode=%#o, want 0600", got)
+	}
+	admin := os.Getenv("CODEX_REMOTE_CLIENT_BLACKBOX_ADMIN")
+	if admin == "" {
+		return
+	}
+	responseHTTP, err := noProxyClient().Get(admin + "/admin/stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer responseHTTP.Body.Close()
+	var stats struct {
+		RequestIDs  []string                   `json:"requestIds"`
+		LastRequest map[string]json.RawMessage `json:"lastRequest"`
+	}
+	if err := json.NewDecoder(responseHTTP.Body).Decode(&stats); err != nil {
+		t.Fatal(err)
+	}
+	if len(stats.RequestIDs) != 1 {
+		t.Fatalf("request count=%d, want exactly one: %v", len(stats.RequestIDs), stats.RequestIDs)
+	}
+	var request map[string]any
+	if err := json.Unmarshal(stats.LastRequest["downloadWorkspaceEntry"], &request); err != nil {
+		t.Fatal(err)
+	}
+	if request["codexId"] != "codex-1" || request["relativePath"] != "README.md" {
+		t.Fatalf("download request=%#v", request)
 	}
 }
 

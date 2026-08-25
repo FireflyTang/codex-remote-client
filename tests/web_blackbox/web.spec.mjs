@@ -4,6 +4,22 @@ import { collectBrowserIssues, connect, lastRequest, startFixture } from "./harn
 let fixture;
 let browserIssues;
 
+function crc32(buffer) {
+  let value = 0xffffffff;
+  for (const byte of buffer) { value ^= byte; for (let bit = 0; bit < 8; bit += 1) value = (value >>> 1) ^ (0xedb88320 & -(value & 1)); }
+  return (value ^ 0xffffffff) >>> 0;
+}
+
+// A minimal valid stored ZIP lets the browser exercise the real archive
+// contract without relying on an external ZIP program or test dependency.
+function storedZip(name, text) {
+  const filename = Buffer.from(name); const content = Buffer.from(text); const crc = crc32(content);
+  const local = Buffer.alloc(30); local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt32LE(crc, 14); local.writeUInt32LE(content.length, 18); local.writeUInt32LE(content.length, 22); local.writeUInt16LE(filename.length, 26);
+  const central = Buffer.alloc(46); central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt32LE(crc, 16); central.writeUInt32LE(content.length, 20); central.writeUInt32LE(content.length, 24); central.writeUInt16LE(filename.length, 28); central.writeUInt32LE(0, 42);
+  const offset = local.length + filename.length + content.length; const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(central.length + filename.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([local, filename, content, central, filename, end]);
+}
+
 async function openProject(page) {
   const before = (await fixture.state()).requests.filter((request) => request.operation === "listDirectories").length;
   await page.getByRole("button", { name: "打开项目" }).click();
@@ -13,6 +29,9 @@ async function openProject(page) {
   await expect(browser).toBeVisible();
   await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "listDirectories").length).toBeGreaterThan(before);
   await expect(refresh).toBeEnabled();
+	// Wait for the response-driven dialog rerender before asserting the real
+	// keyboard target; focusing the pre-response button races replacement.
+	await page.waitForTimeout(80);
   await refresh.focus();
   await expect(refresh).toBeFocused();
   return dialog;
@@ -77,7 +96,7 @@ async function expectRetainedTerminalTurn(page, { historyFinal = null } = {}) {
   await expect(terminalCard).toHaveCount(1);
   await expect(terminalCard.getByText("任务完成", { exact: true })).toBeVisible();
   await expect(page.getByText("Codex 正在工作", { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: /停止/ })).toHaveCount(0);
+  await expect(page.locator(".composer-wrap").getByRole("button", { name: /停止/ })).toHaveCount(0);
   await expandItem(command);
   await expect(terminalCard.getByText("live bash output", { exact: true })).toBeVisible();
   await expandItem(tool);
@@ -123,8 +142,10 @@ test("connects through the explicit loopback seam and renders multiple Codex ses
 
   await expect.poll(async () => (await fixture.state()).watchLog.filter((entry) => entry.codexId === "codex-beta").length).toBeGreaterThan(0);
   const state = await fixture.state();
-  expect(state.clientHello[0]).toMatchObject({ clientName: "codex-remote-web", protocolVersion: { major: 1, minor: 0 } });
+  expect(state.clientHello[0]).toMatchObject({ clientName: "codex-remote-web", protocolVersion: { major: 1, minor: 1, patch: 2 } });
   await expect.poll(async () => (await fixture.state()).pongs).toBeGreaterThan(0);
+	await fixture.admin("ping");
+	await expect.poll(async () => (await fixture.state()).foregroundPongs.some((ids) => ids.includes("codex-alpha"))).toBeTruthy();
   expect(state.watchLog.filter((entry) => entry.codexId === "codex-alpha" && entry.mode === "WATCH_MODE_RESET")).toHaveLength(1);
   expect(state.watchLog.some((entry) => entry.codexId === "codex-beta" && entry.mode === "WATCH_MODE_RESET")).toBeTruthy();
   for (const connectionId of new Set(state.watchLog.map((entry) => entry.connectionId))) {
@@ -381,20 +402,149 @@ test("shows an ordinary directory error without offering missing-directory creat
   expect((await fixture.state()).requests.filter((request) => request.operation === "createCodex")).toHaveLength(before.requests.filter((request) => request.operation === "createCodex").length);
 });
 
-test("keeps project files honest and task context including filtered warnings usable", async ({ page }) => {
+test("browses Host-backed project files and keeps task context including filtered warnings usable", async ({ page }) => {
   const panel = page.locator(".context-panel");
   await expect(panel.getByRole("tab", { name: "项目文件" })).toBeVisible();
   await expect(panel.getByRole("tab", { name: "任务上下文" })).toHaveAttribute("aria-selected", "true");
+  // The access event is the authoritative live source and must survive the
+  // concurrent initial metadata/tree reads performed when the files tab mounts.
+  await fixture.admin("workspace-access?codexId=codex-alpha&state=allowed");
   await panel.getByRole("tab", { name: "项目文件" }).click();
-  await expect(panel.getByText("/work/alpha", { exact: true })).toBeVisible();
-  await expect(panel.getByText("当前 Host 协议尚未提供文件列表和文件读取接口。", { exact: true })).toBeVisible();
-  await expect(panel.locator(".context-files")).toHaveCount(0);
+	await panel.getByRole("button", { name: "刷新" }).click();
+  await expect(panel.getByText("README.md", { exact: true })).toBeVisible();
+  await expect(panel.getByText("src", { exact: true })).toBeVisible();
+  await expect(panel.getByText("可写入项目文件", { exact: true })).toBeVisible();
+  await expect(panel.getByText("上传上限：32.0 KB；下载上限：32.0 KB", { exact: true })).toBeVisible();
+  await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "getWorkspace").length).toBeGreaterThan(0);
+  await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "listWorkspaceEntries").length).toBeGreaterThan(0);
 
   await panel.getByRole("tab", { name: "任务上下文" }).click();
   await expect(panel.getByRole("heading", { name: "工作目录" })).toBeVisible();
   await fixture.admin("emit-warning-noise");
   await expect(panel.getByText("Runtime restarted while processing the turn", { exact: false })).toHaveCount(1);
   await expect(panel.getByText("mcpServer/startupStatus/updated", { exact: false })).toHaveCount(0);
+});
+
+test("uses workspace read/write/upload/download with revision tokens and remains readable while agents run", async ({ page }) => {
+  const panel = page.locator(".context-panel");
+  await fixture.admin("workspace-access?codexId=codex-alpha&state=allowed");
+  await panel.getByRole("tab", { name: "项目文件" }).click();
+  await expect(panel.getByText("README.md", { exact: true })).toBeVisible();
+  await panel.getByText("README.md", { exact: true }).click();
+  const editorModal = page.getByRole("dialog", { name: "编辑 README.md" });
+  await expect(editorModal).toBeVisible();
+  const editor = editorModal.getByLabel("文件内容");
+  await expect(editor).toHaveValue(/Alpha workspace/);
+  await expect(editorModal.locator(".code-editor pre")).toHaveText("1\n2\n3\n4");
+  await editor.fill("# Changed\n");
+  await editorModal.getByRole("button", { name: "保存" }).click();
+  await expect.poll(async () => lastRequest(await fixture.state(), "writeWorkspaceTextFile")?.payload).toMatchObject({ codexId: "codex-alpha", relativePath: "README.md", utf8Text: "# Changed\n", expectedRevision: "rev-readme-1", expectedQuiescenceToken: "q-2" });
+  await editorModal.getByRole("button", { name: "关闭", exact: true }).click();
+  page.once("dialog", (dialog) => dialog.accept());
+  await panel.locator('input[type="file"]').setInputFiles({ name: "upload.txt", mimeType: "text/plain", buffer: Buffer.from("file") });
+  await expect.poll(async () => lastRequest(await fixture.state(), "uploadWorkspaceEntry")?.payload).toMatchObject({ codexId: "codex-alpha", destinationPath: "upload.txt", kind: "WORKSPACE_UPLOAD_KIND_REGULAR_FILE", expectedQuiescenceToken: "q-3" });
+	const regularUpload = lastRequest(await fixture.state(), "uploadWorkspaceEntry").payload;
+	expect(regularUpload).not.toHaveProperty("condition");
+	expect(regularUpload).not.toHaveProperty("expectedRevision");
+  await panel.getByText("upload.txt", { exact: true }).click();
+  const uploadedModal = page.getByRole("dialog", { name: "编辑 upload.txt" });
+  await expect(uploadedModal.getByLabel("文件内容")).toHaveValue("file");
+  await uploadedModal.getByRole("button", { name: "关闭", exact: true }).click();
+
+  page.once("dialog", (dialog) => dialog.accept());
+  await panel.locator('input[type="file"]').setInputFiles({ name: "archive.zip", mimeType: "application/zip", buffer: storedZip("nested/inside.txt", "inside ZIP\n") });
+  await expect.poll(async () => lastRequest(await fixture.state(), "uploadWorkspaceEntry")?.payload).toMatchObject({ destinationPath: "archive.zip", kind: "WORKSPACE_UPLOAD_KIND_ZIP_DIRECTORY", expectedQuiescenceToken: "q-4" });
+	const zipUpload = lastRequest(await fixture.state(), "uploadWorkspaceEntry").payload;
+	expect(zipUpload).not.toHaveProperty("condition");
+	expect(zipUpload).not.toHaveProperty("expectedRevision");
+  await expect(panel.getByText("archive.zip", { exact: true })).toBeVisible();
+  await panel.getByText("archive.zip", { exact: true }).click();
+  await expect(panel.getByText("nested", { exact: true })).toBeVisible();
+  await panel.getByText("nested", { exact: true }).click();
+  await panel.getByText("inside.txt", { exact: true }).click();
+  const zipEditor = page.getByRole("dialog", { name: "编辑 archive.zip/nested/inside.txt" });
+  await expect(zipEditor.getByLabel("文件内容")).toHaveValue("inside ZIP\n");
+  await zipEditor.getByRole("button", { name: "关闭", exact: true }).click();
+  await panel.getByRole("button", { name: "上级" }).click();
+  await panel.getByRole("button", { name: "上级" }).click();
+
+  await fixture.admin("workspace-access?codexId=codex-alpha&state=busy");
+  await expect(panel.getByText("当前为只读", { exact: true })).toBeVisible();
+  await panel.getByText("README.md", { exact: true }).click();
+  const readOnlyModal = page.getByRole("dialog", { name: "编辑 README.md" });
+  await expect(readOnlyModal.getByLabel("文件内容")).toHaveAttribute("readonly", "");
+  await expect(readOnlyModal.getByRole("button", { name: "保存" })).toBeDisabled();
+  await readOnlyModal.getByRole("button", { name: "关闭", exact: true }).click();
+
+  const beforeURL = page.url();
+  const beforeConnects = (await fixture.state()).connectionsOpened;
+  await page.getByRole("link", { name: "打开 README.md" }).click();
+  const linkedModal = page.getByRole("dialog", { name: "编辑 README.md" });
+  await expect(linkedModal).toBeVisible();
+  await expect(linkedModal.getByLabel("文件内容")).toHaveValue("# Changed\n");
+  expect(page.url()).toBe(beforeURL);
+  expect((await fixture.state()).connectionsOpened).toBe(beforeConnects);
+});
+
+test("renders lease states, rejects busy unmanage, and StartTurn restores an unmanaged Codex", async ({ page }) => {
+  const rail = page.getByRole("complementary", { name: "Codex 会话栏" });
+  await fixture.admin("management?codexId=codex-alpha&state=expiring");
+  const alpha = rail.locator(".session-entry").filter({ hasText: "Alpha workspace" });
+  await expect(alpha.getByText("即将休眠", { exact: true })).toBeVisible();
+  await expect(page.getByText("管理租约即将到期，Codex 将进入休眠", { exact: true })).toBeVisible();
+  await expect(page.getByText("Management lease expires soon", { exact: true })).toHaveCount(0);
+	const expiringDeadline = Number((await fixture.state()).codexes["codex-alpha"].managedUntilUnixMs);
+	await fixture.admin("ping");
+	await expect(alpha.getByText("已唤醒", { exact: true })).toBeVisible();
+	await expect.poll(async () => Number((await fixture.state()).codexes["codex-alpha"].managedUntilUnixMs)).toBeGreaterThan(expiringDeadline);
+  await alpha.click({ button: "right" });
+  await page.locator(".session-context-menu").getByRole("button", { name: "休眠" }).click();
+  await page.getByRole("dialog", { name: "休眠 Codex" }).getByRole("button", { name: "休眠" }).click();
+  await expect(alpha.locator(".session-state")).toContainText("休眠");
+  await page.getByLabel("任务内容").fill("restore management");
+  await page.getByRole("button", { name: "发送" }).click();
+  await expect(alpha.getByText("已唤醒", { exact: true })).toBeVisible();
+
+  const beta = rail.locator(".session-entry").filter({ hasText: "Beta approvals" });
+	await beta.locator(".session-row").click();
+  await beta.click({ button: "right" });
+  await page.locator(".session-context-menu").getByRole("button", { name: "休眠" }).click();
+  await page.getByRole("dialog", { name: "休眠 Codex" }).getByRole("button", { name: "休眠" }).click();
+  await expect(beta.getByRole("alert")).toContainText("active turn");
+  await expect.poll(async () => lastRequest(await fixture.state(), "unmanageCodex")?.payload).toEqual({ codexId: "codex-beta" });
+});
+
+test("renames, sleeps, and forgets a Codex through the terminal watch and ListCodexes reconciliation", async ({ page }) => {
+  const rail = page.getByRole("complementary", { name: "Codex 会话栏" });
+  const alpha = rail.locator(".session-entry").filter({ hasText: "/work/alpha" });
+  const beforeList = (await fixture.state()).requests.filter((request) => request.operation === "listCodexes").length;
+
+  await alpha.click({ button: "right" });
+  await page.locator(".session-context-menu").getByRole("button", { name: "重命名" }).click();
+  const rename = page.getByRole("dialog", { name: "重命名 Codex" });
+  await rename.getByLabel("标题").fill("Archived after rename");
+  await rename.getByRole("button", { name: "保存标题" }).click();
+  await expect(alpha.getByText("Archived after rename", { exact: true })).toBeVisible();
+  await expect.poll(async () => lastRequest(await fixture.state(), "renameCodex")?.payload).toEqual({ codexId: "codex-alpha", title: "Archived after rename" });
+
+  await alpha.click({ button: "right" });
+  await page.locator(".session-context-menu").getByRole("button", { name: "休眠" }).click();
+  const archive = page.getByRole("dialog", { name: "休眠 Codex" });
+  await archive.getByRole("button", { name: "休眠" }).click();
+  await expect(alpha.locator(".session-state")).toContainText("休眠");
+  await expect.poll(async () => lastRequest(await fixture.state(), "unmanageCodex")?.payload).toEqual({ codexId: "codex-alpha" });
+
+  await alpha.click({ button: "right" });
+  await page.locator(".session-context-menu").getByRole("button", { name: "忘记记录" }).click();
+  const forget = page.getByRole("dialog", { name: "忘记 Host 记录" });
+  await expect(forget.getByText("不会删除 native session 或工作目录。", { exact: true })).toBeVisible();
+  await forget.getByRole("button", { name: "忘记记录" }).click();
+  await expect(rail.getByText("Archived after rename", { exact: true })).toHaveCount(0);
+  await expect.poll(async () => lastRequest(await fixture.state(), "forgetCodex")?.payload).toEqual({ codexId: "codex-alpha" });
+  await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "listCodexes").length).toBeGreaterThan(beforeList);
+  const state = await fixture.state();
+  expect(state.codexes).not.toHaveProperty("codex-alpha");
+  expect(state.forgottenWatches).toEqual(expect.arrayContaining([expect.objectContaining({ codexId: "codex-alpha" })]));
 });
 
 test("allows the first message while a newly created app-server thread has no materialized history", async ({ page }) => {
@@ -539,15 +689,20 @@ test("compacts completed process steps without hiding exceptional work and uses 
 test("keeps the draft and replays events produced during a transient disconnect through RESUMED", async ({ page }) => {
   await page.getByLabel("任务内容").fill("draft survives reconnect");
   const before = await fixture.state();
+  const beforeCursor = String(before.heads["codex-alpha"]);
   const beforeRestore = before.requests.filter((request) => request.operation === "getHost").length;
   await fixture.admin("disconnect");
   await fixture.admin("emit-offline?codexId=codex-alpha&message=Offline%20event%20was%20replayed");
   await expect.poll(async () => (await fixture.state()).connectionsOpened).toBeGreaterThan(before.connectionsOpened);
   await expect.poll(async () => (await fixture.state()).requests.filter((request) => request.operation === "getHost").length).toBeGreaterThan(beforeRestore);
   await expect(page.getByLabel("任务内容")).toHaveValue("draft survives reconnect");
+  const recoveryState = await fixture.state();
+  const resumed = recoveryState.watchLog.filter((entry) => entry.codexId === "codex-alpha" && entry.mode === "WATCH_MODE_RESUMED").at(-1);
+  expect(resumed, JSON.stringify(recoveryState.watchLog)).toMatchObject({ afterEventSeq: beforeCursor });
+  expect(resumed.replayedEvents).toBeGreaterThanOrEqual(1);
   await expect(page.getByText("Offline event was replayed")).toBeVisible();
-  const state = await fixture.state();
-  expect(state.watchLog, JSON.stringify(state.watchLog)).toContainEqual(expect.objectContaining({ codexId: "codex-alpha", mode: "WATCH_MODE_RESUMED", afterEventSeq: "0", replayedEvents: 1 }));
+  const state = recoveryState;
+  expect(state.watchLog, JSON.stringify(state.watchLog)).toContainEqual(expect.objectContaining({ codexId: "codex-alpha", mode: "WATCH_MODE_RESUMED", afterEventSeq: beforeCursor }));
 });
 
 test("retains a terminal live turn throughout delayed history reconciliation and deduplicates the returned turn", async ({ page }) => {

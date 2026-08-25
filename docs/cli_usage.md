@@ -46,7 +46,7 @@ The default shell is designed for a person rather than a test harness:
 $ ./.tools/bin/codex-remote-client --host devbox.example.ts.net shell
 Starting embedded Tailscale node "codex-client-..."...
 Tailnet ready ([100.x.y.z])
-Connected: Host ..., runtime RUNTIME_STATUS_READY, protocol 1.0
+Connected: Host ..., runtime RUNTIME_STATUS_READY, protocol 1.1.2
 Codex Remote interactive shell. Type help for commands; quit exits.
 
 codex> doctor
@@ -101,7 +101,7 @@ answers, use the typed command with `--answers-json`.
 
 ## Typed commands
 
-All thirteen Host RPCs have a typed command:
+All twenty-two Host RPCs have a typed command:
 
 ```bash
 ./.tools/bin/codex-remote-client --host HOST get-host
@@ -117,6 +117,15 @@ All thirteen Host RPCs have a typed command:
 ./.tools/bin/codex-remote-client --host HOST interrupt-turn --codex-id CODEX --turn-id TURN
 ./.tools/bin/codex-remote-client --host HOST respond-approval --codex-id CODEX --approval-id ID --decision allow
 ./.tools/bin/codex-remote-client --host HOST respond-user-input --codex-id CODEX --request-id ID --select Q=OPT --free-form Q2=text
+./.tools/bin/codex-remote-client --host HOST unmanage-codex --codex-id CODEX
+./.tools/bin/codex-remote-client --host HOST rename-codex --codex-id CODEX --title 'New title'
+./.tools/bin/codex-remote-client --host HOST forget-codex --codex-id CODEX
+./.tools/bin/codex-remote-client --host HOST get-workspace --codex-id CODEX
+./.tools/bin/codex-remote-client --host HOST list-workspace-entries --codex-id CODEX --directory src
+./.tools/bin/codex-remote-client --host HOST read-workspace-text-file --codex-id CODEX --path README.md
+./.tools/bin/codex-remote-client --host HOST write-workspace-text-file --codex-id CODEX --path README.md --content-file ./README.md --condition replace-only --expected-revision REVISION --expected-quiescence-token TOKEN
+./.tools/bin/codex-remote-client --host HOST upload-workspace-entry --codex-id CODEX --destination assets --kind zip --content-file ./assets.zip --expected-quiescence-token TOKEN
+./.tools/bin/codex-remote-client --host HOST download-workspace-entry --codex-id CODEX --path assets --output-file ./assets.zip
 ```
 
 `respond-user-input --answers-json FILE` accepts a ProtoJSON array of
@@ -124,6 +133,17 @@ All thirteen Host RPCs have a typed command:
 `--free-form question_id=text` are repeatable. `start-turn --text` is also
 repeatable and supports `--model`, `--mode`, `--approval-policy`, and
 `--reasoning-effort`.
+
+`unmanage-codex` only archives the Host management lease; it does not delete
+the Host record or workspace. `forget-codex` permanently removes an unmanaged
+Host record while leaving the native session untouched.
+
+Use `get-workspace` before a mutation and copy its quiescence token. Every
+text write or upload requires `--expected-quiescence-token`; text
+`create-only` requires an empty revision, `replace-only` requires
+`--expected-revision`, and `upsert` accepts either the empty expected-absent
+revision or a current revision. Upload is always create-or-complete-replace and
+does not accept a revision or write condition.
 
 Without `--json`, typed commands print a compact human summary. With `--json`,
 a one-shot command writes exactly one `Response` ProtoJSON object to stdout.
@@ -166,7 +186,12 @@ For automation and protocol diagnosis, start `--json shell`. Each stdin line is:
 RPC types are the lower-camel protocol names: `getHost`, `listDirectories`,
 `listSessionCandidates`, `listCodexes`, `createCodex`, `importSession`,
 `watchCodex`, `unwatchCodex`, `listHistory`, `startTurn`, `interruptTurn`,
-`respondApproval`, and `respondUserInput`. RPC lines execute concurrently.
+`respondApproval`, `respondUserInput`, `unmanageCodex`, `renameCodex`,
+`forgetCodex`, `getWorkspace`,
+`listWorkspaceEntries`, `readWorkspaceTextFile`, `writeWorkspaceTextFile`,
+`uploadWorkspaceEntry`, and `downloadWorkspaceEntry`. RPC lines execute
+concurrently. Payloads are strict ProtoJSON, so workspace bytes use base64 and
+workspace enums use their named protocol values.
 Stdout is NDJSON with `kind` equal to `connection`, `response`, `event`,
 `state`, or `error`; stderr remains diagnostic-only.
 Connection transition objects come only from the client's real connection

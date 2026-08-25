@@ -16,6 +16,7 @@ type PreparedInvocation struct {
 	Invocation Invocation
 	Request    *remotev1.Request
 	ShellJSON  bool
+	OutputFile string
 }
 
 func Prepare(inv Invocation, output io.Writer) (PreparedInvocation, error) {
@@ -59,5 +60,8 @@ func Prepare(inv Invocation, output io.Writer) (PreparedInvocation, error) {
 	}
 	request.RequestId = inv.Options.RPCRequestID
 	prepared.Request = request
+	if command == "download-workspace-entry" {
+		prepared.OutputFile = flagValue(inv.Args, "--output-file")
+	}
 	return prepared, nil
 }

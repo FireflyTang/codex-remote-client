@@ -1,78 +1,58 @@
-import React, { useState } from "react";
-import { Files, FolderOpen, Pulse, Warning, X } from "@phosphor-icons/react";
+import React, { useEffect, useRef, useState } from "react";
+import { DownloadSimple, File, FileZip, Files, FloppyDisk, Folder, FolderOpen, Pulse, UploadSimple, Warning, X } from "@phosphor-icons/react";
 
 const tail = (value) => String(value || "").toLowerCase().split("_").at(-1);
-const FORMAL_WARNING_CODES = new Set([
-  "WARNING_CODE_LIVE_SESSION_CONCURRENCY_RISK",
-  "WARNING_CODE_HISTORY_IMPORT_INCOMPLETE",
-  "WARNING_CODE_AUDIT_DEGRADED",
-  "WARNING_CODE_RUNTIME_RESTARTED",
-]);
+const FORMAL_WARNING_CODES = new Set(["WARNING_CODE_LIVE_SESSION_CONCURRENCY_RISK", "WARNING_CODE_HISTORY_IMPORT_INCOMPLETE", "WARNING_CODE_AUDIT_DEGRADED", "WARNING_CODE_RUNTIME_RESTARTED"]);
 const NOISY_UNMAPPED_WARNING = /^unmapped app-server event (?:mcpserver\/startupstatus\/updated|thread\/goal\/cleared):/i;
 const UNMAPPED_APP_SERVER_EVENT = /^unmapped app-server event ([^:]+):\s*([\s\S]*)$/i;
+function parsedUnmappedEvent(message) { const match = UNMAPPED_APP_SERVER_EVENT.exec(message); if (!match) return null; try { const payload = JSON.parse(match[2]); return payload && typeof payload === "object" ? { method: match[1].toLowerCase(), payload } : null; } catch { return null; } }
+export function isRoutineUnmappedAppServerWarning(message) { if (NOISY_UNMAPPED_WARNING.test(message)) return true; const match = UNMAPPED_APP_SERVER_EVENT.exec(message); if (!match) return false; const method = match[1].toLowerCase(); if (method === "thread/tokenusage/updated") return true; if (method !== "hook/started" && method !== "hook/completed") return false; const run = parsedUnmappedEvent(message)?.payload?.run; return Boolean(run && typeof run === "object" && (method === "hook/started" ? run.status === "running" : run.status === "completed" && !run.error && !run.failureReason)); }
+const LEASE_EXPIRING_WARNING_CODE = "WARNING_CODE_MANAGEMENT_EXPIRING_SOON";
+const LEASE_EXPIRING_WARNINGS = new Set(["Management lease expires soon", "Codex management lease is expiring soon"]);
+const managementState = (codex) => String(codex?.managementState || codex?.management_state || codex?.management?.state || codex?.management || "").toUpperCase();
+export function visibleWarnings(warnings, codex) { const sleeping = /(?:^|_)UNMANAGED$/.test(managementState(codex)); const seen = new Set(); return warnings.flatMap((warning) => { const code = warning?.code || ""; let message = warning?.message || String(warning); if (code === LEASE_EXPIRING_WARNING_CODE || (code === "WARNING_CODE_UNSPECIFIED" && LEASE_EXPIRING_WARNINGS.has(message))) { if (sleeping) return []; message = "管理租约即将到期，Codex 将进入休眠"; } const key = JSON.stringify([code, message]); if ((!FORMAL_WARNING_CODES.has(code) && isRoutineUnmappedAppServerWarning(message)) || seen.has(key)) return []; seen.add(key); return [{ key, message }]; }); }
+export function CompletenessNotice({ completeness, compact = false }) { const incomplete = Boolean(completeness?.incomplete); const truncated = Boolean(completeness?.truncated); if (!incomplete && !truncated) return null; return <div className={`completeness-notice ${compact ? "compact" : ""}`} role="status"><strong>{[incomplete && "内容不完整", truncated && "输出已截断"].filter(Boolean).join(" · ")}</strong>{completeness?.reason && <span>{completeness.reason}</span>}</div>; }
 
-function parsedUnmappedEvent(message) {
-  const match = UNMAPPED_APP_SERVER_EVENT.exec(message);
-  if (!match) return null;
-  try {
-    const payload = JSON.parse(match[2]);
-    return payload && typeof payload === "object"
-      ? { method: match[1].toLowerCase(), payload }
-      : null;
-  } catch {
-    return null;
-  }
+const valueAt = (object, ...keys) => keys.map((key) => object?.[key]).find((value) => value !== undefined && value !== null);
+const fileName = (path) => String(path || "").split("/").filter(Boolean).at(-1) || ".";
+const formatBytes = (bytes) => { const n = Number(bytes); if (!Number.isFinite(n)) return ""; if (n < 1024) return `${n} B`; if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`; return `${(n / 1024 ** 2).toFixed(1)} MB`; };
+const formatMtime = (value) => { const n = Number(value); return n ? new Date(n).toLocaleString() : ""; };
+export const entryPath = (entry) => valueAt(entry, "relativePath", "relative_path", "path", "name") || "";
+const isDirectory = (entry) => /directory|dir/i.test(String(valueAt(entry, "kind", "type") || "")) || Boolean(valueAt(entry, "directory", "isDirectory", "is_directory"));
+const accessAllowed = (access) => /allowed/i.test(String(valueAt(access, "mutationStatus", "mutation_status") || ""));
+const accessReason = (access) => valueAt(access, "reason", "writeReason", "write_reason", "message") || "所有 agent 停止后才可写入或上传。";
+const decodeBase64 = (value) => Uint8Array.from(atob(value || ""), (char) => char.charCodeAt(0));
+export const workspaceSupported = (capabilities) => Boolean(capabilities);
+export const canOpenWorkspaceText = (entry) => Boolean(valueAt(entry, "textViewable", "text_viewable"));
+export const canSaveWorkspaceText = (entry, access) => accessAllowed(access) && Boolean(valueAt(entry, "textEditable", "text_editable"));
+export const workspaceParent = (path) => String(path || "").split("/").slice(0, -1).join("/");
+export function workspaceEntryForPath(workspace, path) { const directories = workspace?.directoriesByPath || workspace?.directories_by_path || {}; return Object.values(directories).flatMap((listing) => listing?.entries || []).find((entry) => entryPath(entry) === path); }
+export async function resolveRequestedWorkspaceFile(controller, codexId, workspace, relativePath) { const cached = workspaceEntryForPath(workspace, relativePath); if (cached) return { entry: cached, loaded: false }; const result = await controller.readWorkspaceTextFile(codexId, relativePath); return { entry: result?.entry || { relativePath }, loaded: true }; }
+
+export function WorkspaceEditorModal({ controller, codexId, relativePath, workspace, capabilities, loaded = false, onClose }) {
+  const [text, setText] = useState(""); const [initial, setInitial] = useState(""); const [busy, setBusy] = useState("read"); const [error, setError] = useState(""); const textareaRef = useRef(null); const numbersRef = useRef(null);
+  const access = workspace?.accessState || workspace?.access_state || {}; const openFile = workspace?.openFile || workspace?.open_file; const opened = entryPath(openFile?.entry || openFile) === relativePath ? openFile : null; const entry = workspaceEntryForPath(workspace, relativePath) || opened?.entry || { relativePath }; const content = valueAt(opened, "utf8Text", "utf8_text", "text", "content");
+  const revision = valueAt(entry, "revision") || workspace?.revision || ""; const editable = canSaveWorkspaceText(entry, access); const lines = Math.max(1, text.split("\n").length); const dirty = text !== initial;
+  useEffect(() => { if (loaded) { setBusy(""); return undefined; } let active = true; setBusy("read"); setError(""); controller.readWorkspaceTextFile(codexId, relativePath).catch((reason) => active && setError(reason?.message || String(reason))).finally(() => active && setBusy("")); return () => { active = false; }; }, [controller, codexId, relativePath, loaded]);
+  useEffect(() => { if (content === undefined) return; setText(content || ""); setInitial(content || ""); }, [content, relativePath, revision]);
+  const save = async () => { if (!editable || busy) return; setBusy("save"); setError(""); try { await controller.writeWorkspaceTextFile({ codexId, relativePath, utf8Text: text, expectedRevision: revision, expectedQuiescenceToken: valueAt(access, "quiescenceToken", "quiescence_token") || "", condition: "WORKSPACE_WRITE_CONDITION_UPSERT" }); setInitial(text); } catch (reason) { setError(reason?.message || String(reason)); } finally { setBusy(""); } };
+  const close = () => { if (!busy && (!dirty || globalThis.confirm?.("放弃未保存的修改？"))) onClose(); };
+  const syncScroll = () => { if (numbersRef.current && textareaRef.current) numbersRef.current.scrollTop = textareaRef.current.scrollTop; };
+  return <div className="modal-backdrop workspace-editor-backdrop" role="presentation" onMouseDown={(event) => event.currentTarget === event.target && close()}><section className="modal workspace-editor-modal" role="dialog" aria-modal="true" aria-label={`编辑 ${relativePath}`}><header><div className="workspace-editor-title"><strong>{relativePath}</strong><small>revision {revision || "—"} · {editable ? "可编辑" : "只读"}</small></div><button className="icon-button" type="button" aria-label="关闭文件编辑器" onClick={close}>×</button></header><div className="workspace-editor-body">{busy === "read" && <div className="empty-small">正在读取文件…</div>}{!editable && <WorkspaceAccessNotice access={access} />}{error && <div className="inline-error" role="alert">{error}</div>}<div className="code-editor"><pre ref={numbersRef} aria-hidden="true">{Array.from({ length: lines }, (_, index) => index + 1).join("\n")}</pre><textarea ref={textareaRef} aria-label="文件内容" value={text} readOnly={!editable || busy === "read"} onScroll={syncScroll} onChange={(event) => setText(event.target.value)} /></div></div><footer className="workspace-editor-foot"><small>{dirty ? "有未保存的修改" : "已保存"}</small><button className="secondary" type="button" disabled={Boolean(busy)} onClick={close}>关闭</button><button className="primary" type="button" disabled={!editable || !dirty || Boolean(busy)} onClick={save}><FloppyDisk size={15} />{busy === "save" ? "保存中…" : "保存"}</button></footer></section></div>;
 }
 
-export function isRoutineUnmappedAppServerWarning(message) {
-  if (NOISY_UNMAPPED_WARNING.test(message)) return true;
-  const match = UNMAPPED_APP_SERVER_EVENT.exec(message);
-  if (!match) return false;
-  const method = match[1].toLowerCase();
-  if (method === "thread/tokenusage/updated") return true;
-  if (method !== "hook/started" && method !== "hook/completed") return false;
+export function DownloadOnlyModal({ controller, codexId, entry, capabilities, onClose }) { const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const path = entryPath(entry); const limit = Number(valueAt(capabilities, "maxInlineDownloadBytes", "max_inline_download_bytes") || 0); const tooLarge = limit > 0 && Number(valueAt(entry, "sizeBytes", "size_bytes", "size") || 0) > limit; const download = async () => { if (tooLarge || busy) return; setBusy(true); try { const result = await controller.downloadWorkspaceEntry(codexId, path); const link = document.createElement("a"); link.href = URL.createObjectURL(new Blob([decodeBase64(valueAt(result, "content", "data", "bytes") || "")])); link.download = valueAt(result, "filename", "fileName", "file_name") || fileName(path); link.click(); URL.revokeObjectURL(link.href); } catch (reason) { setError(reason?.message || String(reason)); } finally { setBusy(false); } }; return <div className="modal-backdrop" role="presentation"><section className="modal download-only-modal" role="dialog" aria-modal="true" aria-label={`文件 ${path}`}><header><h2>{fileName(path)}</h2><button className="icon-button" type="button" aria-label="关闭" onClick={onClose}>×</button></header><div className="dialog-form"><p className="dialog-intro">此文件不能作为文本编辑；仅可下载。</p><code>{path}</code>{tooLarge && <div className="inline-error">文件超过 Host 下载上限（{formatBytes(limit)}），无法通过此 Web 客户端下载。</div>}{error && <div className="inline-error">{error}</div>}<footer><button className="secondary" type="button" onClick={onClose}>关闭</button><button className="primary" type="button" disabled={tooLarge || busy} onClick={download}>{busy ? "下载中…" : "下载"}</button></footer></div></section></div>; }
 
-  const event = parsedUnmappedEvent(message);
-  const run = event?.payload?.run;
-  if (!run || typeof run !== "object") return false;
-  if (method === "hook/started") return run.status === "running";
-  return (
-    run.status === "completed" &&
-    !run.error &&
-    !run.failureReason
-  );
+export function ProjectFiles({ controller, codexId, workspace, capabilities, requestedPath, onRequestedPathHandled }) {
+  const [directory, setDirectory] = useState(""); const [busy, setBusy] = useState(""); const [error, setError] = useState(""); const [modal, setModal] = useState(null); const requestIntent = useRef(0); const supported = workspaceSupported(capabilities); const access = workspace?.accessState || workspace?.access_state || {}; const allowed = accessAllowed(access); const directories = workspace?.directoriesByPath || workspace?.directories_by_path || {}; const listing = directories[directory] || directories[directory || "."] || workspace?.root || {}; const entries = valueAt(listing, "entries", "workspaceEntries", "workspace_entries") || []; const textLimit = Number(valueAt(capabilities, "maxTextFileBytes", "max_text_file_bytes") || 0); const uploadLimit = Number(valueAt(capabilities, "maxInlineUploadBytes", "max_inline_upload_bytes") || 0); const downloadLimit = Number(valueAt(capabilities, "maxInlineDownloadBytes", "max_inline_download_bytes") || 0);
+  const load = async (path = directory) => { if (!supported) return; const intent = ++requestIntent.current; setDirectory(path); setBusy("list"); setError(""); try { await controller.listWorkspaceEntries(codexId, path); } catch (reason) { if (requestIntent.current === intent) setError(reason?.message || String(reason)); } finally { if (requestIntent.current === intent) setBusy(""); } };
+  useEffect(() => { requestIntent.current += 1; setDirectory(""); setError(""); setModal(null); if (!supported || !codexId) return; controller.getWorkspace(codexId).catch((reason) => setError(reason?.message || String(reason))); if (!directories[""] && !workspace?.loading) load(""); }, [codexId, supported]);
+  useEffect(() => { if (!requestedPath) return undefined; let active = true; const openRequested = async () => { setBusy("read"); try { const result = await resolveRequestedWorkspaceFile(controller, codexId, workspace, requestedPath); if (!active) return; if (isDirectory(result.entry)) load(requestedPath); else setModal({ kind: "editor", entry: result.entry, loaded: result.loaded }); } catch (reason) { if (active) setError(`无法打开文件：${reason?.message || String(reason)}`); } finally { if (active) { setBusy(""); onRequestedPathHandled?.(); } } }; openRequested(); return () => { active = false; }; }, [requestedPath, codexId]);
+  const open = (entry) => { if (isDirectory(entry)) return load(entryPath(entry)); const size = Number(valueAt(entry, "sizeBytes", "size_bytes", "size") || 0); if (canOpenWorkspaceText(entry) && (!textLimit || size <= textLimit)) setModal({ kind: "editor", entry }); else setModal({ kind: "download", entry }); };
+  const upload = async (event) => { const selected = event.target.files?.[0]; event.target.value = ""; if (!selected || !allowed) return; if (uploadLimit && selected.size > uploadLimit) { setError(`上传文件超过 Host 限制（最大 ${formatBytes(uploadLimit)}）。`); return; } const archive = /\.zip$/i.test(selected.name); const destinationPath = directory ? `${directory}/${selected.name}` : selected.name; if (globalThis.confirm && !globalThis.confirm(`上传 ${selected.name} 到 ${destinationPath}？这会${archive ? "完整替换目标目录" : "创建或完整替换同名普通文件"}。`)) return; setBusy("upload"); try { await controller.uploadWorkspaceEntry({ codexId, destinationPath, kind: archive ? "WORKSPACE_UPLOAD_KIND_ZIP_DIRECTORY" : "WORKSPACE_UPLOAD_KIND_REGULAR_FILE", content: new Uint8Array(await selected.arrayBuffer()), expectedQuiescenceToken: valueAt(access, "quiescenceToken", "quiescence_token") || "" }); await load(directory); } catch (reason) { setError(reason?.message || String(reason)); } finally { setBusy(""); } };
+  if (!supported) return <div className="context-body file-empty"><FolderOpen size={24} weight="duotone" /><p>当前 Host 未声明项目文件能力。</p><small>文件浏览、读取、下载、保存和上传均不可用。</small></div>;
+  return <><div className="file-toolbar"><button type="button" onClick={() => load(directory)} disabled={Boolean(busy)}>{busy === "list" ? "刷新中…" : "刷新"}</button>{directory && <button type="button" onClick={() => load(workspaceParent(directory))}>上级</button>}<label className={!allowed ? "disabled" : ""}><UploadSimple size={14} />上传文件/ZIP<input type="file" accept=".zip,*/*" disabled={!allowed || Boolean(busy)} onChange={upload} /></label><span className="file-path" title={directory || workspace?.root?.relativePath}>{directory || "."}</span></div><WorkspaceAccessNotice access={access} /><div className="upload-note">上传会无条件创建或完整替换同名普通文件；ZIP 会完整替换目标目录。仍需所有 agent 停止。</div>{uploadLimit > 0 && <div className="file-limit">上传上限：{formatBytes(uploadLimit)}；下载上限：{downloadLimit ? formatBytes(downloadLimit) : "Host 未声明"}</div>}{error && <div className="inline-error">{error}</div>}<ul className="file-list">{entries.map((entry) => { const path = entryPath(entry); const directoryEntry = isDirectory(entry); return <li key={path}><button type="button" onClick={() => open(entry)}><span>{directoryEntry ? <Folder size={16} weight="fill" /> : /\.zip$/i.test(path) ? <FileZip size={16} /> : <File size={16} />}</span><span>{fileName(path)}</span></button><div className="file-entry-meta">{directoryEntry ? "目录" : formatBytes(valueAt(entry, "sizeBytes", "size_bytes", "size"))}{formatMtime(valueAt(entry, "mtimeUnixMs", "mtime_unix_ms")) && ` · ${formatMtime(valueAt(entry, "mtimeUnixMs", "mtime_unix_ms"))}`}</div></li>; })}</ul>{!entries.length && <div className="file-empty">{workspace?.loading ? "正在读取项目文件…" : "此目录为空"}</div>}{modal?.kind === "editor" && <WorkspaceEditorModal controller={controller} codexId={codexId} relativePath={entryPath(modal.entry)} workspace={workspace} capabilities={capabilities} loaded={modal.loaded} onClose={() => setModal(null)} />}{modal?.kind === "download" && <DownloadOnlyModal controller={controller} codexId={codexId} entry={modal.entry} capabilities={capabilities} onClose={() => setModal(null)} />}</>;
 }
 
-export function visibleWarnings(warnings) {
-  const seen = new Set();
-  const visible = [];
-  for (const warning of warnings) {
-    const code = warning?.code || "";
-    const message = warning?.message || String(warning);
-    if (!FORMAL_WARNING_CODES.has(code) && isRoutineUnmappedAppServerWarning(message)) continue;
-    const key = JSON.stringify([code, message]);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    visible.push({ key, message });
-  }
-  return visible;
-}
-
-export function CompletenessNotice({ completeness, compact = false }) {
-  const incomplete = Boolean(completeness?.incomplete);
-  const truncated = Boolean(completeness?.truncated);
-  if (!incomplete && !truncated) return null;
-  return <div className={`completeness-notice ${compact ? "compact" : ""}`} role="status"><strong>{[incomplete && "内容不完整", truncated && "输出已截断"].filter(Boolean).join(" · ")}</strong>{completeness?.reason && <span>{completeness.reason}</span>}</div>;
-}
-
-export function ProjectFilesPlaceholder({ cwd }) {
-  return <div className="context-body project-files-placeholder"><div className="placeholder-file-icon"><FolderOpen size={24} weight="duotone" /></div><h3>项目文件</h3><code title={cwd}>{cwd}</code><p>当前 Host 协议尚未提供文件列表和文件读取接口。</p><small>接口接入后将在此浏览项目文件。</small></div>;
-}
-
-export default function ContextPanel({ view, collapsed, mobileOpen, hidden = false, closeButtonRef, onMobileClose }) {
-  const [tab, setTab] = useState("context");
-  const codex = view?.codex; const turn = view?.activeTurn || view?.active_turn; const requests = view?.pendingRequests || view?.pending_requests || []; const files = [];
-  (turn?.items || []).forEach((item) => (item.fileChange || item.file_change)?.changes?.forEach((change) => files.push(change)));
-  const warnings = visibleWarnings(codex?.warnings || []);
-  return <aside id="context-panel" className={`context-panel ${collapsed ? "collapsed" : ""} ${mobileOpen ? "mobile-open" : ""}`} aria-label="项目面板" aria-hidden={hidden} inert={hidden}><header><strong>项目</strong><button ref={closeButtonRef} className="icon-button drawer-close" type="button" aria-label="关闭项目面板" onClick={onMobileClose}><X size={19} /></button></header><div className="context-tabs" role="tablist" aria-label="项目信息"><button type="button" role="tab" aria-selected={tab === "files"} onClick={() => setTab("files")}><Files size={15} />项目文件</button><button type="button" role="tab" aria-selected={tab === "context"} onClick={() => setTab("context")}><Pulse size={15} />任务上下文</button></div>{!codex ? <div className="context-empty">选择一个 Codex 查看项目信息</div> : tab === "files" ? <ProjectFilesPlaceholder cwd={codex.cwd} /> : <div className="context-body"><CompletenessNotice completeness={view?.completeness} compact /><section><h3>工作目录</h3><code title={codex.cwd}>{codex.cwd}</code></section><section className="facts"><div><span>状态</span><strong>{tail(codex.status) || "未知"}</strong></div><div><span>待处理</span><strong>{requests.length}</strong></div></section>{files.length > 0 && <section><h3>本轮修改</h3><ul className="context-files">{files.map((file, index) => <li key={`${file.path}-${index}`}><span>{tail(file.kind).slice(0, 1).toUpperCase() || "M"}</span>{file.path || file.newPath || file.new_path}</li>)}</ul></section>}{warnings.length > 0 && <section><h3>提醒</h3>{warnings.map((warning) => <div className="warning-note" key={warning.key}><Warning size={15} weight="fill" />{warning.message}</div>)}</section>}<section><h3>标识</h3><code className="id-code">{codex.codexId || codex.codex_id}</code></section></div>}</aside>;
-}
+function WorkspaceAccessNotice({ access }) { const allowed = accessAllowed(access); const agents = Number(valueAt(access, "activeAgentCount", "active_agent_count") || 0); return <div className={`workspace-access ${allowed ? "allowed" : "denied"}`}><strong>{allowed ? "可写入项目文件" : "当前为只读"}</strong><span>{allowed ? "所有 agent 已停止；保存和上传可用。" : accessReason(access)}</span><small>活跃 agent：{agents}；读取和下载始终可用。</small></div>; }
+export default function ContextPanel({ view, workspace, workspaceCapabilities, controller, collapsed, mobileOpen, hidden = false, closeButtonRef, onMobileClose, requestedPath, onRequestedPathHandled }) { const [tab, setTab] = useState("context"); const codex = view?.codex; const turn = view?.activeTurn || view?.active_turn; const requests = view?.pendingRequests || view?.pending_requests || []; const files = []; useEffect(() => { if (requestedPath) setTab("files"); }, [requestedPath]); (turn?.items || []).forEach((item) => (item.fileChange || item.file_change)?.changes?.forEach((change) => files.push(change))); const warnings = visibleWarnings(codex?.warnings || [], codex); return <aside id="context-panel" className={`context-panel ${collapsed ? "collapsed" : ""} ${mobileOpen ? "mobile-open" : ""}`} aria-label="项目面板" aria-hidden={hidden} inert={hidden}><header><strong>项目</strong><button ref={closeButtonRef} className="icon-button drawer-close" type="button" aria-label="关闭项目面板" onClick={onMobileClose}><X size={19} /></button></header><div className="context-tabs" role="tablist" aria-label="项目信息"><button type="button" role="tab" aria-selected={tab === "files"} onClick={() => setTab("files")}><Files size={15} />项目文件</button><button type="button" role="tab" aria-selected={tab === "context"} onClick={() => setTab("context")}><Pulse size={15} />任务上下文</button></div>{!codex ? <div className="context-empty">选择一个 Codex 查看项目信息</div> : tab === "files" ? <ProjectFiles controller={controller} codexId={codex.codexId || codex.codex_id} workspace={workspace} capabilities={workspaceCapabilities} requestedPath={requestedPath} onRequestedPathHandled={onRequestedPathHandled} /> : <div className="context-body"><CompletenessNotice completeness={view?.completeness} compact /><section><h3>工作目录</h3><code title={codex.cwd}>{codex.cwd}</code></section><section className="facts"><div><span>状态</span><strong>{tail(codex.status) || "未知"}</strong></div><div><span>待处理</span><strong>{requests.length}</strong></div></section><section><h3>活跃 Turn</h3><code>{turn?.turnId || turn?.turn_id || "无"}</code></section>{files.length > 0 && <section><h3>本轮文件改动</h3><ul className="context-files">{files.map((change, index) => <li key={`${change.path || change.relativePath || index}`}><span>{change.kind || "~"}</span>{change.path || change.relativePath}</li>)}</ul></section>}{warnings.length > 0 && <section><h3>警告</h3>{warnings.map((warning) => <div className="warning-note" key={warning.key}><Warning size={14} /> {warning.message}</div>)}</section>}</div>}</aside>; }

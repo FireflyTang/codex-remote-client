@@ -88,6 +88,15 @@ Commands:
   interrupt-turn           Interrupt the active turn
   respond-approval         Resolve a pending approval
   respond-user-input       Resolve one or more input questions
+  unmanage-codex           Release a Codex management lease
+  rename-codex             Change a Codex display title
+  forget-codex             Delete an unmanaged Codex Host record
+  get-workspace            Show one Codex workspace root and mutation gate
+  list-workspace-entries   List a workspace directory
+  read-workspace-text-file Read one UTF-8 workspace file
+  write-workspace-text-file Write one UTF-8 workspace file
+  upload-workspace-entry   Upload a regular file or ZIP directory
+  download-workspace-entry Download a regular file or ZIP directory
   shell                    Start the human shell (use global --json for NDJSON)
   help                     Show this help
 

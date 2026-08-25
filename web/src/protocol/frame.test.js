@@ -5,10 +5,10 @@ import { protocolSchema } from "./schema.generated.js";
 describe("canonical ProtoJSON frames", () => {
   it("encodes the client hello with canonical field names", () => {
     expect(JSON.parse(encodeFrame({ clientHello: {
-      clientId: "client", clientRunId: "run", protocolVersion: { major: 1, minor: 0 },
+      clientId: "client", clientRunId: "run", protocolVersion: { major: 1, minor: 1, patch: 2 },
       clientName: "web", clientVersion: "1",
     } }))).toEqual({ clientHello: {
-      clientId: "client", clientRunId: "run", protocolVersion: { major: 1, minor: 0 },
+      clientId: "client", clientRunId: "run", protocolVersion: { major: 1, minor: 1, patch: 2 },
       clientName: "web", clientVersion: "1",
     } });
   });
@@ -46,7 +46,7 @@ describe("canonical ProtoJSON frames", () => {
   it("accepts real ServerHello capabilities with non-empty scalar lists", () => {
     const frame = decodeFrame(JSON.stringify({ serverHello: {
       connectionId: "conn", hostId: "host", hostRunId: "run",
-      protocolVersion: { major: 1, minor: 0 }, hostVersion: "demo",
+      protocolVersion: { major: 1, minor: 1, patch: 2 }, hostVersion: "demo",
       hostStatus: "HOST_STATUS_READY",
       runtime: { status: "RUNTIME_STATUS_READY", codexVersion: "codex-demo", restartCount: "0" },
       capabilities: {
@@ -63,7 +63,7 @@ describe("canonical ProtoJSON frames", () => {
   it("rejects wrong string, uint32, and Event envelope types", () => {
     const hello = {
       connectionId: "conn", hostId: "host", hostRunId: "run",
-      protocolVersion: { major: 1, minor: 0 }, hostVersion: "demo", hostStatus: "HOST_STATUS_READY",
+      protocolVersion: { major: 1, minor: 1, patch: 2 }, hostVersion: "demo", hostStatus: "HOST_STATUS_READY",
       runtime: { status: "RUNTIME_STATUS_READY" },
       capabilities: { approvalPolicies: ["on-request"], maxWatchesPerConnection: 16 },
       heartbeatIntervalMs: "1000", connectionTimeoutMs: "3000", maxFrameBytes: "1048576",
@@ -81,16 +81,21 @@ describe("canonical ProtoJSON frames", () => {
   it("exposes locked generated metadata and descriptor-added reachable fields", () => {
     expect(protocolSchema.metadata).toEqual({
       module: "github.com/FireflyTang/codex-remote-protocol",
-      releaseVersion: "v1.0.0",
-      sourceCommit: "b4f2e6c49961bf956f4a3887483965a3edc731db",
-      descriptorSha256: "d2d155ba9e14d62a924c3c407f6c10be9e1eccaff5b5e1e4ddcdff264df7eee2",
-      wireVersion: "1.0",
+      releaseVersion: "v1.1.2",
+      sourceCommit: "f4e147fd6aba4571f2753d8d1864a4ab936b0db9",
+      descriptorSha256: "6639fcaf3f91e2199f39916e5add55e5512b476463fd1105c06f662b77fa580a",
+      wireVersion: "1.1.2",
       websocketSubprotocol: "codex-remote.v1.protojson",
     });
     expect(protocolSchema.messages["codex.remote.v1.TurnOptions"].fields.reasoningEffort).toMatchObject({
       protoName: "reasoning_effort", type: { kind: "scalar", scalar: "string" },
     });
     expect(protocolSchema.messages["codex.remote.v1.UserInputRequestState"].fields.resolvedAnswers.repeated).toBe(true);
+    expect(protocolSchema.messages["codex.remote.v1.Pong"].fields.foregroundCodexIds.repeated).toBe(true);
+    expect(protocolSchema.messages["codex.remote.v1.Event"].fields.workspaceAccessStateUpdated).toBeDefined();
+    expect(protocolSchema.messages["codex.remote.v1.Event"].fields.codexForgotten).toBeDefined();
+    expect(protocolSchema.messages["codex.remote.v1.Request"].fields.renameCodex).toBeDefined();
+    expect(protocolSchema.messages["codex.remote.v1.Response"].fields.forgetCodex).toBeDefined();
   });
 
   it("validates request fields recursively from the generated descriptor", () => {
@@ -106,6 +111,10 @@ describe("canonical ProtoJSON frames", () => {
     expect(() => encodeFrame({ request: {
       requestId: "r", sentAtUnixMs: "1",
       startTurn: { codexId: "c", options: { invented: true } },
+    } })).toThrow(/unknown field/);
+    expect(() => encodeFrame({ request: {
+      requestId: "r", sentAtUnixMs: "1",
+      uploadWorkspaceEntry: { codexId: "c", destinationPath: "entry", kind: "WORKSPACE_UPLOAD_KIND_REGULAR_FILE", content: "eA==", expectedQuiescenceToken: "q", condition: "WORKSPACE_WRITE_CONDITION_UPSERT" },
     } })).toThrow(/unknown field/);
   });
 

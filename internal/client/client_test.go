@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
 	"github.com/FireflyTang/codex-remote-client/internal/transport"
 	remotev1 "github.com/FireflyTang/codex-remote-protocol/gen/go/codex/remote/v1"
+	"github.com/coder/websocket"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -113,7 +113,7 @@ func newFakeConn(run, connection string) *fakeConn {
 func validServerHello(run, connection string) *remotev1.ServerHello {
 	return &remotev1.ServerHello{
 		ConnectionId: connection, HostId: "host", HostRunId: run,
-		ProtocolVersion: &remotev1.ProtocolVersion{Major: 1, Minor: 0},
+		ProtocolVersion: &remotev1.ProtocolVersion{Major: 1, Minor: 1, Patch: 2},
 		Runtime:         &remotev1.RuntimeInfo{Status: remotev1.RuntimeStatus_RUNTIME_STATUS_READY}, Capabilities: &remotev1.Capabilities{},
 		HeartbeatIntervalMs: 10, ConnectionTimeoutMs: 30, MaxFrameBytes: 1 << 20,
 	}
@@ -207,7 +207,7 @@ func connectTestClient(t *testing.T, c *Client, f *fakeConn) {
 		t.Fatal(err)
 	}
 	frame := f.receive(t)
-	if h := frame.GetClientHello(); h == nil || h.ClientId != "client" || h.ClientRunId != "client-run" || h.ProtocolVersion.Major != 1 || h.ProtocolVersion.Minor != 0 {
+	if h := frame.GetClientHello(); h == nil || h.ClientId != "client" || h.ClientRunId != "client-run" || h.ProtocolVersion.Major != 1 || h.ProtocolVersion.Minor != 1 || h.ProtocolVersion.Patch != 2 {
 		t.Fatalf("ClientHello = %+v", frame)
 	}
 }
@@ -269,6 +269,31 @@ func TestStrictHandshake(t *testing.T) {
 				}
 			})
 		}
+	})
+	t.Run("accepts complete workspace capabilities", func(t *testing.T) {
+		f := newFakeConn("run", "conn")
+		server := validServerHello("run", "conn")
+		server.Capabilities.Workspace = &remotev1.WorkspaceCapabilities{MaxTextFileBytes: 1, MaxInlineUploadBytes: 1, MaxInlineDownloadBytes: 1, MaxArchiveExpandedBytes: 1, MaxArchiveEntryCount: 1}
+		<-f.reads
+		f.send(&remotev1.Frame{Payload: &remotev1.Frame_ServerHello{ServerHello: server}})
+		c := newTestClient(t, f)
+		if err := c.Connect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.receive(t)
+		_ = c.Close()
+	})
+	t.Run("rejects incomplete workspace capabilities", func(t *testing.T) {
+		f := newFakeConn("run", "conn")
+		server := validServerHello("run", "conn")
+		server.Capabilities.Workspace = &remotev1.WorkspaceCapabilities{MaxTextFileBytes: 1, MaxInlineUploadBytes: 1, MaxInlineDownloadBytes: 1, MaxArchiveExpandedBytes: 1}
+		<-f.reads
+		f.send(&remotev1.Frame{Payload: &remotev1.Frame_ServerHello{ServerHello: server}})
+		c := newTestClient(t, f)
+		if err := c.Connect(context.Background()); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("handshake error = %v", err)
+		}
+		_ = f.receive(t)
 	})
 }
 
@@ -348,8 +373,9 @@ func TestPingPongAndRemoteClose(t *testing.T) {
 	f := newFakeConn("run", "conn")
 	c := newTestClient(t, f)
 	connectTestClient(t, c, f)
+	c.SetForegroundCodexIDs([]string{"codex-b", "codex-a", "codex-a", ""})
 	f.send(&remotev1.Frame{Payload: &remotev1.Frame_Ping{Ping: &remotev1.Ping{Nonce: 7, SentAtUnixMs: 100}}})
-	if pong := f.receive(t).GetPong(); pong == nil || pong.Nonce != 7 || pong.PingSentAtUnixMs != 100 {
+	if pong := f.receive(t).GetPong(); pong == nil || pong.Nonce != 7 || pong.PingSentAtUnixMs != 100 || !equalStringSlices(pong.ForegroundCodexIds, []string{"codex-a", "codex-b"}) {
 		t.Fatalf("automatic Pong = %+v", pong)
 	}
 	pingResult := make(chan *remotev1.Pong, 1)
@@ -372,6 +398,18 @@ func TestPingPongAndRemoteClose(t *testing.T) {
 	if !errors.As(c.Err(), &remote) || !remote.Close.ReconnectAllowed || remote.Error() == "" {
 		t.Fatalf("close error = %v", c.Err())
 	}
+}
+
+func equalStringSlices(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func TestWatchReducerAndExplicitReconnectRewatch(t *testing.T) {
@@ -778,6 +816,49 @@ func TestUnknownAndDuplicateResponseIDsAreProtocolErrors(t *testing.T) {
 	})
 }
 
+func TestV11ResponseAssociationMismatchIsProtocolError(t *testing.T) {
+	tests := []struct {
+		name    string
+		request *remotev1.Request
+		result  any
+	}{
+		{"unmanage", &remotev1.Request{RequestId: "unmanage", Request: &remotev1.Request_UnmanageCodex{UnmanageCodex: &remotev1.UnmanageCodexRequest{CodexId: "expected"}}}, &remotev1.Response_UnmanageCodex{UnmanageCodex: &remotev1.UnmanageCodexResponse{Codex: &remotev1.Codex{CodexId: "other"}}}},
+		{"rename", &remotev1.Request{RequestId: "rename", Request: &remotev1.Request_RenameCodex{RenameCodex: &remotev1.RenameCodexRequest{CodexId: "expected", Title: "expected title"}}}, &remotev1.Response_RenameCodex{RenameCodex: &remotev1.RenameCodexResponse{Codex: &remotev1.Codex{CodexId: "expected", Title: "other title"}}}},
+		{"forget", &remotev1.Request{RequestId: "forget", Request: &remotev1.Request_ForgetCodex{ForgetCodex: &remotev1.ForgetCodexRequest{CodexId: "expected"}}}, &remotev1.Response_ForgetCodex{ForgetCodex: &remotev1.ForgetCodexResponse{CodexId: "other"}}},
+		{"get-workspace", &remotev1.Request{RequestId: "workspace", Request: &remotev1.Request_GetWorkspace{GetWorkspace: &remotev1.GetWorkspaceRequest{CodexId: "expected"}}}, &remotev1.Response_GetWorkspace{GetWorkspace: &remotev1.GetWorkspaceResponse{CodexId: "other"}}},
+		{"list-workspace", &remotev1.Request{RequestId: "list", Request: &remotev1.Request_ListWorkspaceEntries{ListWorkspaceEntries: &remotev1.ListWorkspaceEntriesRequest{CodexId: "expected", RelativeDirectory: "src"}}}, &remotev1.Response_ListWorkspaceEntries{ListWorkspaceEntries: &remotev1.ListWorkspaceEntriesResponse{CodexId: "expected", RelativeDirectory: "other"}}},
+		{"read-workspace", &remotev1.Request{RequestId: "read", Request: &remotev1.Request_ReadWorkspaceTextFile{ReadWorkspaceTextFile: &remotev1.ReadWorkspaceTextFileRequest{CodexId: "expected", RelativePath: "a.txt"}}}, &remotev1.Response_ReadWorkspaceTextFile{ReadWorkspaceTextFile: &remotev1.ReadWorkspaceTextFileResponse{Entry: &remotev1.WorkspaceEntry{RelativePath: "b.txt"}}}},
+		{"write-workspace", &remotev1.Request{RequestId: "write", Request: &remotev1.Request_WriteWorkspaceTextFile{WriteWorkspaceTextFile: &remotev1.WriteWorkspaceTextFileRequest{CodexId: "expected", RelativePath: "a.txt"}}}, &remotev1.Response_WriteWorkspaceTextFile{WriteWorkspaceTextFile: &remotev1.WriteWorkspaceTextFileResponse{Entry: &remotev1.WorkspaceEntry{RelativePath: "b.txt"}}}},
+		{"upload-workspace", &remotev1.Request{RequestId: "upload", Request: &remotev1.Request_UploadWorkspaceEntry{UploadWorkspaceEntry: &remotev1.UploadWorkspaceEntryRequest{CodexId: "expected", DestinationPath: "dest"}}}, &remotev1.Response_UploadWorkspaceEntry{UploadWorkspaceEntry: &remotev1.UploadWorkspaceEntryResponse{Entry: &remotev1.WorkspaceEntry{RelativePath: "other"}}}},
+		{"download-workspace", &remotev1.Request{RequestId: "download", Request: &remotev1.Request_DownloadWorkspaceEntry{DownloadWorkspaceEntry: &remotev1.DownloadWorkspaceEntryRequest{CodexId: "expected", RelativePath: "a.zip"}}}, &remotev1.Response_DownloadWorkspaceEntry{DownloadWorkspaceEntry: &remotev1.DownloadWorkspaceEntryResponse{Entry: &remotev1.WorkspaceEntry{RelativePath: "b.zip"}}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeConn("run", "conn")
+			c := newTestClient(t, f)
+			connectTestClient(t, c, f)
+			result := make(chan error, 1)
+			go func() { _, err := c.Do(context.Background(), tc.request); result <- err }()
+			request := f.receive(t).GetRequest()
+			if request == nil || request.GetRequestId() != tc.request.GetRequestId() {
+				t.Fatalf("request = %+v", request)
+			}
+			f.send(responseFrame(tc.request.GetRequestId(), tc.result))
+			if err := <-result; !errors.Is(err, ErrProtocol) {
+				t.Fatalf("Do error = %v", err)
+			}
+			select {
+			case <-c.Done():
+			case <-time.After(time.Second):
+				t.Fatal("connection did not close after response association mismatch")
+			}
+			if !errors.Is(c.Err(), ErrProtocol) {
+				t.Fatalf("connection error = %v", c.Err())
+			}
+		})
+	}
+}
+
 func TestManyConcurrentRequestsRaceSafe(t *testing.T) {
 	f := newFakeConn("run", "conn")
 	c := newTestClient(t, f)
@@ -824,6 +905,24 @@ func responseFrame(id string, result any) *remotev1.Frame {
 	case *remotev1.Response_StartTurn:
 		r.Result = result
 	case *remotev1.Response_WatchCodex:
+		r.Result = result
+	case *remotev1.Response_UnmanageCodex:
+		r.Result = result
+	case *remotev1.Response_RenameCodex:
+		r.Result = result
+	case *remotev1.Response_ForgetCodex:
+		r.Result = result
+	case *remotev1.Response_GetWorkspace:
+		r.Result = result
+	case *remotev1.Response_ListWorkspaceEntries:
+		r.Result = result
+	case *remotev1.Response_ReadWorkspaceTextFile:
+		r.Result = result
+	case *remotev1.Response_WriteWorkspaceTextFile:
+		r.Result = result
+	case *remotev1.Response_UploadWorkspaceEntry:
+		r.Result = result
+	case *remotev1.Response_DownloadWorkspaceEntry:
 		r.Result = result
 	case *remotev1.Response_Error:
 		r.Result = result

@@ -48,4 +48,19 @@ describe("CurrentView reducer", () => {
     expect(resumed.view.codex.codexId).toBe("c");
     expect(resumed.cursor).toEqual({ eventSeq: "0", hostRunId: "run" });
   });
+
+  it("tracks the newest workspace access state transition", () => {
+    let entry = reset();
+    entry = applyEvent(entry, event(1, { workspaceAccessStateUpdated: { accessState: {
+      mutationStatus: "WORKSPACE_MUTATION_STATUS_BUSY", activeAgentCount: 2,
+      observedAtUnixMs: "10", generation: "4",
+    } } }), "run");
+    entry = applyEvent(entry, event(2, { workspaceAccessStateUpdated: { accessState: {
+      mutationStatus: "WORKSPACE_MUTATION_STATUS_ALLOWED", activeAgentCount: 0,
+      quiescenceToken: "epoch-5", observedAtUnixMs: "20", generation: "5",
+    } } }), "run");
+    expect(entry.view.workspaceAccessState).toMatchObject({
+      mutationStatus: "WORKSPACE_MUTATION_STATUS_ALLOWED", generation: "5", quiescenceToken: "epoch-5",
+    });
+  });
 });

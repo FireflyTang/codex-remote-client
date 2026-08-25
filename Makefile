@@ -11,7 +11,7 @@ CLIENT_BIN := $(BIN_DIR)/codex-remote-client
 WEB_DIR := $(CURDIR)/web
 NPM := npm
 
-.PHONY: tools protocol-check protocol-generate generate test check build clean-tools web-install web-test web-wasm web-build web-dev web-derp-port-check web-check
+.PHONY: tools protocol-check protocol-generate generate test check build clean-tools web-install web-test web-wasm web-build web-dev web-derp-port-check web-check integration-smoke integration-full
 
 tools: $(GO)
 
@@ -64,6 +64,14 @@ web-derp-port-check: $(GO)
 # This is deterministic local coverage only. It deliberately does not attempt
 # a real interactive Tailnet login or require a reachable Host.
 web-check: web-test web-build web-derp-port-check
+
+# Explicit real-Host checks. They are intentionally outside check/test and do
+# not start or modify the Host process.
+integration-smoke:
+	./scripts/integration-real-host.sh smoke
+
+integration-full:
+	./scripts/integration-real-host.sh full
 
 check: protocol-check test
 

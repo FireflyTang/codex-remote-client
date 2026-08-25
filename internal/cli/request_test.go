@@ -9,9 +9,13 @@ import (
 	remotev1 "github.com/FireflyTang/codex-remote-protocol/gen/go/codex/remote/v1"
 )
 
-func TestBuildAllThirteenRequests(t *testing.T) {
+func TestBuildAllProtocolRequests(t *testing.T) {
 	answerFile := filepath.Join(t.TempDir(), "answers.json")
+	contentFile := filepath.Join(t.TempDir(), "content.bin")
 	if err := os.WriteFile(answerFile, []byte(`[{"questionId":"q1","selectedOptionIds":["yes"]}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(contentFile, []byte("content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	tests := []struct {
@@ -22,6 +26,9 @@ func TestBuildAllThirteenRequests(t *testing.T) {
 		{"create-codex", []string{"--cwd", "/tmp", "--title", "demo"}}, {"import-session", []string{"--session-id", "s1"}}, {"watch", []string{"--codex-id", "c1"}}, {"unwatch", []string{"--codex-id", "c1"}},
 		{"list-history", []string{"--codex-id", "c1"}}, {"start-turn", []string{"--codex-id", "c1", "--text", "hello"}}, {"interrupt-turn", []string{"--codex-id", "c1", "--turn-id", "t1"}},
 		{"respond-approval", []string{"--codex-id", "c1", "--approval-id", "a1", "--decision", "allow-for-session"}}, {"respond-user-input", []string{"--codex-id", "c1", "--request-id", "u1", "--answers-json", answerFile}},
+		{"unmanage-codex", []string{"--codex-id", "c1"}}, {"rename-codex", []string{"--codex-id", "c1", "--title", "renamed"}}, {"forget-codex", []string{"--codex-id", "c1"}}, {"get-workspace", []string{"--codex-id", "c1"}}, {"list-workspace-entries", []string{"--codex-id", "c1", "--directory", "src"}},
+		{"read-workspace-text-file", []string{"--codex-id", "c1", "--path", "README.md"}}, {"write-workspace-text-file", []string{"--codex-id", "c1", "--path", "README.md", "--text", "hello", "--condition", "upsert", "--expected-quiescence-token", "quiet"}},
+		{"upload-workspace-entry", []string{"--codex-id", "c1", "--destination", "asset.bin", "--content-file", contentFile, "--kind", "file", "--expected-quiescence-token", "quiet"}}, {"download-workspace-entry", []string{"--codex-id", "c1", "--path", "asset.bin", "--output-file", filepath.Join(t.TempDir(), "out.bin")}},
 	}
 	for _, test := range tests {
 		t.Run(test.command, func(t *testing.T) {
@@ -33,6 +40,45 @@ func TestBuildAllThirteenRequests(t *testing.T) {
 				t.Fatal("missing request oneof")
 			}
 		})
+	}
+}
+
+func TestWorkspaceMutationPreconditions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"missing-token", []string{"--codex-id", "c", "--path", "f", "--text", "x"}},
+		{"create-revision", []string{"--codex-id", "c", "--path", "f", "--text", "x", "--condition", "create-only", "--expected-revision", "r", "--expected-quiescence-token", "q"}},
+		{"replace-no-revision", []string{"--codex-id", "c", "--path", "f", "--text", "x", "--condition", "replace-only", "--expected-quiescence-token", "q"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := BuildRequest("write-workspace-text-file", tc.args, new(bytes.Buffer)); err == nil {
+				t.Fatal("expected precondition error")
+			}
+		})
+	}
+	request, err := BuildRequest("write-workspace-text-file", []string{"--codex-id", "c", "--path", "f", "--text", "x", "--condition", "replace-only", "--expected-revision", "r", "--expected-quiescence-token", "q"}, new(bytes.Buffer))
+	if err != nil || request.GetWriteWorkspaceTextFile() == nil {
+		t.Fatalf("request=%v err=%v", request, err)
+	}
+}
+
+func TestWorkspaceUploadUsesOnlyQuiescenceToken(t *testing.T) {
+	content := filepath.Join(t.TempDir(), "upload.bin")
+	if err := os.WriteFile(content, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--codex-id", "c", "--destination", "target", "--content-file", content, "--expected-quiescence-token", "q"}
+	request, err := BuildRequest("upload-workspace-entry", args, new(bytes.Buffer))
+	if err != nil || request.GetUploadWorkspaceEntry().GetExpectedQuiescenceToken() != "q" {
+		t.Fatalf("request=%+v err=%v", request, err)
+	}
+	if _, err := BuildRequest("upload-workspace-entry", append(args, "--condition", "upsert"), new(bytes.Buffer)); err == nil {
+		t.Fatal("upload condition was accepted")
+	}
+	if _, err := BuildRequest("upload-workspace-entry", []string{"--codex-id", "c", "--destination", "target", "--content-file", content}, new(bytes.Buffer)); err == nil {
+		t.Fatal("upload without token was accepted")
 	}
 }
 

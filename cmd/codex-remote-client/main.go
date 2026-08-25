@@ -126,7 +126,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if hello := core.ServerHello(); hello != nil {
-		fmt.Fprintf(stderr, "Connected: Host %s, runtime %s, protocol %d.%d\n", hello.GetHostId(), hello.GetRuntime().GetStatus(), hello.GetProtocolVersion().GetMajor(), hello.GetProtocolVersion().GetMinor())
+		fmt.Fprintf(stderr, "Connected: Host %s, runtime %s, protocol %d.%d.%d\n", hello.GetHostId(), hello.GetRuntime().GetStatus(), hello.GetProtocolVersion().GetMajor(), hello.GetProtocolVersion().GetMinor(), hello.GetProtocolVersion().GetPatch())
 	}
 
 	runner := &cli.Runner{Client: core, Deadline: inv.Options.Deadline, JSON: inv.Options.JSON, Stdout: stdout, Stderr: stderr, Changes: core.Changes()}
@@ -136,7 +136,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "watch":
 		err = runner.WatchRequest(ctx, prepared.Request)
 	default:
-		err = runner.ExecuteRequest(ctx, prepared.Request)
+		err = runner.ExecutePrepared(ctx, prepared.Request, prepared.OutputFile)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "codex-remote-client: %v\n", err)

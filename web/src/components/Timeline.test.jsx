@@ -3,7 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { PendingRequests, performRequestAction } from "./Requests.jsx";
 import { Timeline } from "./Timeline.jsx";
-import ContextPanel, { CompletenessNotice, ProjectFilesPlaceholder } from "./ContextPanel.jsx";
+import ContextPanel, { CompletenessNotice, ProjectFiles } from "./ContextPanel.jsx";
+import SessionRail, { isOutsideSessionMenu, runSessionMenuAction } from "./SessionRail.jsx";
 import App, { TailnetStatus } from "../App.jsx";
 
 describe("Codex timeline", () => {
@@ -93,11 +94,70 @@ describe("Codex timeline", () => {
     expect(html.match(/runtime-restarted-visible/g)).toHaveLength(1);
   });
 
-  it("renders an honest project-files placeholder without inventing a file tree", () => {
-    const html = renderToStaticMarkup(<ProjectFilesPlaceholder cwd="/src/project-a" />);
-    expect(html).toContain("/src/project-a");
-    expect(html).toContain("尚未提供文件列表和文件读取接口");
-    expect(html).toContain("接口接入后将在此浏览项目文件");
+  it("renders actual project-file controls and keeps writes gated by access state", () => {
+    const html = renderToStaticMarkup(<ProjectFiles controller={{}} codexId="c" workspace={{
+      directoriesByPath: { "": { entries: [{ relativePath: "src", kind: "WORKSPACE_ENTRY_KIND_DIRECTORY" }, { relativePath: "README.md", sizeBytes: "12", mtimeUnixMs: "1780000000000" }] } },
+      accessState: { state: "WORKSPACE_ACCESS_STATE_BLOCKED", activeAgentCount: 2, reason: "任务仍在运行" },
+    }} capabilities={{ maxInlineUploadBytes: "1024" }} />);
+    expect(html).toContain("README.md");
+    expect(html).toContain("上传文件/ZIP");
+    expect(html).toContain("无条件创建或完整替换同名普通文件");
+    expect(html).toContain("ZIP 会完整替换目标目录");
+    expect(html).toContain("当前为只读");
+    expect(html).toContain("活跃 agent：2");
+  });
+
+  it("does not invent workspace actions when Host did not advertise workspace capability", () => {
+    const html = renderToStaticMarkup(<ProjectFiles controller={{
+      getWorkspace: () => { throw new Error("must not call"); }, listWorkspaceEntries: () => { throw new Error("must not call"); },
+    }} codexId="c" workspace={{}} />);
+    expect(html).toContain("未声明项目文件能力");
+    expect(html).not.toContain("上传文件/ZIP");
+    expect(html).not.toContain("刷新");
+  });
+
+  it("maps every management enum without losing the EXPIRING_SOON suffix", () => {
+    const html = renderToStaticMarkup(<SessionRail codexes={[
+      { codexId: "managed", status: "CODEX_STATUS_IDLE", managementState: "MANAGEMENT_STATE_MANAGED", managedUntilUnixMs: String(Date.now() + 60_000) },
+      { codexId: "expiring", status: "CODEX_STATUS_IDLE", managementState: "MANAGEMENT_STATE_EXPIRING_SOON", managedUntilUnixMs: String(Date.now() + 60_000) },
+      { codexId: "unmanaged", status: "CODEX_STATUS_IDLE", managementState: "MANAGEMENT_STATE_UNMANAGED" },
+    ]} selectedId="expiring" onSelect={() => {}} onArchive={() => {}} onForget={() => {}} />);
+    expect(html).toContain("已唤醒");
+    expect(html).toContain("即将休眠");
+    expect(html).toContain("休眠");
+    expect(html).toContain("到期 ");
+    expect(html).not.toContain("session-lifecycle-actions");
+  });
+
+  it("shows an unmanaged idle Codex as sleeping exactly once", () => {
+    const html = renderToStaticMarkup(<SessionRail codexes={[{ codexId: "sleep", title: "测试会话", status: "CODEX_STATUS_IDLE", managementState: "MANAGEMENT_STATE_UNMANAGED" }]} onSelect={() => {}} />);
+    expect(html.match(/休眠/g)).toHaveLength(1);
+    expect(html).not.toContain("待命");
+  });
+
+  it("closes a session menu only for outside pointers and runs inside actions", () => {
+    const inside = {}; const menu = { contains: (target) => target === inside };
+    expect(isOutsideSessionMenu(menu, inside)).toBe(false);
+    expect(isOutsideSessionMenu(menu, {})).toBe(true);
+    const close = vi.fn(); const action = vi.fn(); const codex = { codexId: "c" };
+    runSessionMenuAction(close, action, codex);
+    expect(close).toHaveBeenCalledOnce();
+    expect(action).toHaveBeenCalledWith(codex);
+  });
+
+  it("keeps a lifecycle failure beside the Codex that initiated it", () => {
+    const html = renderToStaticMarkup(<SessionRail codexes={[
+      { codexId: "selected", title: "当前", status: "CODEX_STATUS_IDLE", managementState: "MANAGEMENT_STATE_MANAGED" },
+      { codexId: "failed", title: "失败会话", status: "CODEX_STATUS_IDLE", managementState: "MANAGEMENT_STATE_MANAGED" },
+    ]} selectedId="selected" onSelect={() => {}} onArchive={() => {}} errorId="failed" errorAction="archive" error="Host busy" />);
+    const failedEntry = html.slice(html.indexOf("失败会话"));
+    expect(failedEntry).toContain("休眠失败：Host busy");
+  });
+
+  it("keeps refresh failures separate from a successful stop-management action", () => {
+    const html = renderToStaticMarkup(<SessionRail codexes={[]} refreshError="网络中断" />);
+    expect(html).toContain("会话列表刷新失败：网络中断");
+    expect(html).not.toContain("休眠失败");
   });
 
   it("renders history, turn, and item completeness plus an unloaded-page notice", () => {

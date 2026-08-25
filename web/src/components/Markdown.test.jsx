@@ -2,8 +2,17 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { ItemView, MarkdownContent } from "./Timeline.jsx";
+import { classifyWorkspaceLink, workspaceRelativePath } from "../App.jsx";
 
 describe("Codex Markdown output", () => {
+  it("classifies in-project paths without depending on the page origin", () => {
+    const cwd = "/workspace/calculator";
+    expect(classifyWorkspaceLink("http://linux:4173/workspace/calculator/main.py", cwd, "http://tailnet-host:4173/")).toBe("workspace");
+    expect(workspaceRelativePath("file:///workspace/calculator/main.py", cwd)).toBe("main.py");
+    expect(classifyWorkspaceLink("/workspace/other.py", cwd)).toBe("outside");
+    expect(classifyWorkspaceLink("file:///workspace/calculator/../secret", cwd)).toBe("outside");
+    expect(classifyWorkspaceLink("https://example.test/guide", cwd)).toBe("external");
+  });
   it("renders agent Markdown as structured HTML including GFM tables", () => {
     const source = [
       "# Result",
@@ -25,7 +34,7 @@ describe("Codex Markdown output", () => {
     expect(html).toContain("<h1>Result</h1>");
     expect(html).toContain("<strong>bold</strong>");
     expect(html).toContain("<em>italic</em>");
-    expect(html).toContain('<a href="https://example.test">link</a>');
+    expect(html).toContain('<a href="https://example.test" target="_blank" rel="noopener noreferrer">link</a>');
     expect(html).toContain("<code>inline()</code>");
     expect(html).toContain("<ul>");
     expect(html).toContain('<code class="language-js">const answer = 42;');

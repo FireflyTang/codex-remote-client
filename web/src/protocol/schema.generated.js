@@ -2,10 +2,10 @@
 export const protocolSchema = {
   "metadata": {
     "module": "github.com/FireflyTang/codex-remote-protocol",
-    "releaseVersion": "v1.0.0",
-    "sourceCommit": "b4f2e6c49961bf956f4a3887483965a3edc731db",
-    "descriptorSha256": "d2d155ba9e14d62a924c3c407f6c10be9e1eccaff5b5e1e4ddcdff264df7eee2",
-    "wireVersion": "1.0",
+    "releaseVersion": "v1.1.2",
+    "sourceCommit": "f4e147fd6aba4571f2753d8d1864a4ab936b0db9",
+    "descriptorSha256": "6639fcaf3f91e2199f39916e5add55e5512b476463fd1105c06f662b77fa580a",
+    "wireVersion": "1.1.2",
     "websocketSubprotocol": "codex-remote.v1.protojson"
   },
   "root": "codex.remote.v1.Frame",
@@ -166,6 +166,13 @@ export const protocolSchema = {
             "kind": "scalar",
             "scalar": "string"
           }
+        },
+        "workspace": {
+          "protoName": "workspace",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WorkspaceCapabilities"
+          }
         }
       }
     },
@@ -284,6 +291,20 @@ export const protocolSchema = {
             "scalar": "int64"
           }
         },
+        "managedUntilUnixMs": {
+          "protoName": "managed_until_unix_ms",
+          "type": {
+            "kind": "scalar",
+            "scalar": "int64"
+          }
+        },
+        "managementState": {
+          "protoName": "management_state",
+          "type": {
+            "kind": "enum",
+            "ref": "codex.remote.v1.ManagementState"
+          }
+        },
         "origin": {
           "protoName": "origin",
           "type": {
@@ -321,6 +342,9 @@ export const protocolSchema = {
           }
         }
       }
+    },
+    "codex.remote.v1.CodexForgotten": {
+      "fields": {}
     },
     "codex.remote.v1.CodexUpdated": {
       "fields": {
@@ -517,6 +541,13 @@ export const protocolSchema = {
             "kind": "message",
             "ref": "codex.remote.v1.PendingRequest"
           }
+        },
+        "workspaceAccessState": {
+          "protoName": "workspace_access_state",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WorkspaceAccessState"
+          }
         }
       }
     },
@@ -534,6 +565,56 @@ export const protocolSchema = {
           "type": {
             "kind": "scalar",
             "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.DownloadWorkspaceEntryRequest": {
+      "fields": {
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "relativePath": {
+          "protoName": "relative_path",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.DownloadWorkspaceEntryResponse": {
+      "fields": {
+        "content": {
+          "protoName": "content",
+          "type": {
+            "kind": "scalar",
+            "scalar": "bytes"
+          }
+        },
+        "entry": {
+          "protoName": "entry",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WorkspaceEntry"
+          }
+        },
+        "filename": {
+          "protoName": "filename",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "kind": {
+          "protoName": "kind",
+          "type": {
+            "kind": "enum",
+            "ref": "codex.remote.v1.WorkspaceDownloadKind"
           }
         }
       }
@@ -588,6 +669,13 @@ export const protocolSchema = {
           "type": {
             "kind": "scalar",
             "scalar": "string"
+          }
+        },
+        "codexForgotten": {
+          "protoName": "codex_forgotten",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.CodexForgotten"
           }
         },
         "codexId": {
@@ -673,6 +761,13 @@ export const protocolSchema = {
             "kind": "message",
             "ref": "codex.remote.v1.WarningRaised"
           }
+        },
+        "workspaceAccessStateUpdated": {
+          "protoName": "workspace_access_state_updated",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WorkspaceAccessStateUpdated"
+          }
         }
       },
       "oneofs": [
@@ -681,12 +776,14 @@ export const protocolSchema = {
           "fields": [
             "codexUpdated",
             "turnUpdated",
+            "codexForgotten",
             "itemStarted",
             "itemDelta",
             "itemUpdated",
             "itemCompleted",
             "pendingRequestUpdated",
-            "warningRaised"
+            "warningRaised",
+            "workspaceAccessStateUpdated"
           ]
         }
       ]
@@ -738,6 +835,35 @@ export const protocolSchema = {
           "type": {
             "kind": "scalar",
             "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.ForgetCodexRequest": {
+      "fields": {
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.ForgetCodexResponse": {
+      "fields": {
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "deduplicated": {
+          "protoName": "deduplicated",
+          "type": {
+            "kind": "scalar",
+            "scalar": "bool"
           }
         }
       }
@@ -834,6 +960,42 @@ export const protocolSchema = {
           "type": {
             "kind": "message",
             "ref": "codex.remote.v1.HostInfo"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.GetWorkspaceRequest": {
+      "fields": {
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.GetWorkspaceResponse": {
+      "fields": {
+        "accessState": {
+          "protoName": "access_state",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WorkspaceAccessState"
+          }
+        },
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "workspaceRoot": {
+          "protoName": "workspace_root",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
           }
         }
       }
@@ -1348,6 +1510,64 @@ export const protocolSchema = {
         }
       }
     },
+    "codex.remote.v1.ListWorkspaceEntriesRequest": {
+      "fields": {
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "page": {
+          "protoName": "page",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.PageRequest"
+          }
+        },
+        "relativeDirectory": {
+          "protoName": "relative_directory",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.ListWorkspaceEntriesResponse": {
+      "fields": {
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "entries": {
+          "protoName": "entries",
+          "repeated": true,
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WorkspaceEntry"
+          }
+        },
+        "page": {
+          "protoName": "page",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.PageInfo"
+          }
+        },
+        "relativeDirectory": {
+          "protoName": "relative_directory",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        }
+      }
+    },
     "codex.remote.v1.PageInfo": {
       "fields": {
         "nextPageToken": {
@@ -1465,6 +1685,14 @@ export const protocolSchema = {
     },
     "codex.remote.v1.Pong": {
       "fields": {
+        "foregroundCodexIds": {
+          "protoName": "foreground_codex_ids",
+          "repeated": true,
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
         "nonce": {
           "protoName": "nonce",
           "type": {
@@ -1503,6 +1731,49 @@ export const protocolSchema = {
             "kind": "scalar",
             "scalar": "uint32"
           }
+        },
+        "patch": {
+          "protoName": "patch",
+          "type": {
+            "kind": "scalar",
+            "scalar": "uint32"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.ReadWorkspaceTextFileRequest": {
+      "fields": {
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "relativePath": {
+          "protoName": "relative_path",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.ReadWorkspaceTextFileResponse": {
+      "fields": {
+        "entry": {
+          "protoName": "entry",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WorkspaceEntry"
+          }
+        },
+        "utf8Text": {
+          "protoName": "utf8_text",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
         }
       }
     },
@@ -1513,6 +1784,42 @@ export const protocolSchema = {
           "type": {
             "kind": "scalar",
             "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.RenameCodexRequest": {
+      "fields": {
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "title": {
+          "protoName": "title",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.RenameCodexResponse": {
+      "fields": {
+        "codex": {
+          "protoName": "codex",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.Codex"
+          }
+        },
+        "deduplicated": {
+          "protoName": "deduplicated",
+          "type": {
+            "kind": "scalar",
+            "scalar": "bool"
           }
         }
       }
@@ -1533,11 +1840,32 @@ export const protocolSchema = {
             "scalar": "int64"
           }
         },
+        "downloadWorkspaceEntry": {
+          "protoName": "download_workspace_entry",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.DownloadWorkspaceEntryRequest"
+          }
+        },
+        "forgetCodex": {
+          "protoName": "forget_codex",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.ForgetCodexRequest"
+          }
+        },
         "getHost": {
           "protoName": "get_host",
           "type": {
             "kind": "message",
             "ref": "codex.remote.v1.GetHostRequest"
+          }
+        },
+        "getWorkspace": {
+          "protoName": "get_workspace",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.GetWorkspaceRequest"
           }
         },
         "importSession": {
@@ -1582,6 +1910,27 @@ export const protocolSchema = {
             "ref": "codex.remote.v1.ListSessionCandidatesRequest"
           }
         },
+        "listWorkspaceEntries": {
+          "protoName": "list_workspace_entries",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.ListWorkspaceEntriesRequest"
+          }
+        },
+        "readWorkspaceTextFile": {
+          "protoName": "read_workspace_text_file",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.ReadWorkspaceTextFileRequest"
+          }
+        },
+        "renameCodex": {
+          "protoName": "rename_codex",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.RenameCodexRequest"
+          }
+        },
         "requestId": {
           "protoName": "request_id",
           "type": {
@@ -1617,6 +1966,13 @@ export const protocolSchema = {
             "ref": "codex.remote.v1.StartTurnRequest"
           }
         },
+        "unmanageCodex": {
+          "protoName": "unmanage_codex",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.UnmanageCodexRequest"
+          }
+        },
         "unwatchCodex": {
           "protoName": "unwatch_codex",
           "type": {
@@ -1624,11 +1980,25 @@ export const protocolSchema = {
             "ref": "codex.remote.v1.UnwatchCodexRequest"
           }
         },
+        "uploadWorkspaceEntry": {
+          "protoName": "upload_workspace_entry",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.UploadWorkspaceEntryRequest"
+          }
+        },
         "watchCodex": {
           "protoName": "watch_codex",
           "type": {
             "kind": "message",
             "ref": "codex.remote.v1.WatchCodexRequest"
+          }
+        },
+        "writeWorkspaceTextFile": {
+          "protoName": "write_workspace_text_file",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WriteWorkspaceTextFileRequest"
           }
         }
       },
@@ -1648,7 +2018,16 @@ export const protocolSchema = {
             "startTurn",
             "interruptTurn",
             "respondApproval",
-            "respondUserInput"
+            "respondUserInput",
+            "unmanageCodex",
+            "renameCodex",
+            "forgetCodex",
+            "getWorkspace",
+            "listWorkspaceEntries",
+            "readWorkspaceTextFile",
+            "writeWorkspaceTextFile",
+            "uploadWorkspaceEntry",
+            "downloadWorkspaceEntry"
           ]
         }
       ]
@@ -1749,6 +2128,13 @@ export const protocolSchema = {
             "ref": "codex.remote.v1.CreateCodexResponse"
           }
         },
+        "downloadWorkspaceEntry": {
+          "protoName": "download_workspace_entry",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.DownloadWorkspaceEntryResponse"
+          }
+        },
         "error": {
           "protoName": "error",
           "type": {
@@ -1756,11 +2142,25 @@ export const protocolSchema = {
             "ref": "codex.remote.v1.Error"
           }
         },
+        "forgetCodex": {
+          "protoName": "forget_codex",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.ForgetCodexResponse"
+          }
+        },
         "getHost": {
           "protoName": "get_host",
           "type": {
             "kind": "message",
             "ref": "codex.remote.v1.GetHostResponse"
+          }
+        },
+        "getWorkspace": {
+          "protoName": "get_workspace",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.GetWorkspaceResponse"
           }
         },
         "importSession": {
@@ -1805,6 +2205,27 @@ export const protocolSchema = {
             "ref": "codex.remote.v1.ListSessionCandidatesResponse"
           }
         },
+        "listWorkspaceEntries": {
+          "protoName": "list_workspace_entries",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.ListWorkspaceEntriesResponse"
+          }
+        },
+        "readWorkspaceTextFile": {
+          "protoName": "read_workspace_text_file",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.ReadWorkspaceTextFileResponse"
+          }
+        },
+        "renameCodex": {
+          "protoName": "rename_codex",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.RenameCodexResponse"
+          }
+        },
         "requestId": {
           "protoName": "request_id",
           "type": {
@@ -1840,6 +2261,13 @@ export const protocolSchema = {
             "ref": "codex.remote.v1.StartTurnResponse"
           }
         },
+        "unmanageCodex": {
+          "protoName": "unmanage_codex",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.UnmanageCodexResponse"
+          }
+        },
         "unwatchCodex": {
           "protoName": "unwatch_codex",
           "type": {
@@ -1847,11 +2275,25 @@ export const protocolSchema = {
             "ref": "codex.remote.v1.UnwatchCodexResponse"
           }
         },
+        "uploadWorkspaceEntry": {
+          "protoName": "upload_workspace_entry",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.UploadWorkspaceEntryResponse"
+          }
+        },
         "watchCodex": {
           "protoName": "watch_codex",
           "type": {
             "kind": "message",
             "ref": "codex.remote.v1.WatchCodexResponse"
+          }
+        },
+        "writeWorkspaceTextFile": {
+          "protoName": "write_workspace_text_file",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WriteWorkspaceTextFileResponse"
           }
         }
       },
@@ -1872,6 +2314,15 @@ export const protocolSchema = {
             "interruptTurn",
             "respondApproval",
             "respondUserInput",
+            "unmanageCodex",
+            "renameCodex",
+            "forgetCodex",
+            "getWorkspace",
+            "listWorkspaceEntries",
+            "readWorkspaceTextFile",
+            "writeWorkspaceTextFile",
+            "uploadWorkspaceEntry",
+            "downloadWorkspaceEntry",
             "error"
           ]
         }
@@ -2291,6 +2742,35 @@ export const protocolSchema = {
         }
       }
     },
+    "codex.remote.v1.UnmanageCodexRequest": {
+      "fields": {
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.UnmanageCodexResponse": {
+      "fields": {
+        "codex": {
+          "protoName": "codex",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.Codex"
+          }
+        },
+        "deduplicated": {
+          "protoName": "deduplicated",
+          "type": {
+            "kind": "scalar",
+            "scalar": "bool"
+          }
+        }
+      }
+    },
     "codex.remote.v1.UnwatchCodexRequest": {
       "fields": {
         "codexId": {
@@ -2309,6 +2789,63 @@ export const protocolSchema = {
           "type": {
             "kind": "scalar",
             "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.UploadWorkspaceEntryRequest": {
+      "fields": {
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "content": {
+          "protoName": "content",
+          "type": {
+            "kind": "scalar",
+            "scalar": "bytes"
+          }
+        },
+        "destinationPath": {
+          "protoName": "destination_path",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "expectedQuiescenceToken": {
+          "protoName": "expected_quiescence_token",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "kind": {
+          "protoName": "kind",
+          "type": {
+            "kind": "enum",
+            "ref": "codex.remote.v1.WorkspaceUploadKind"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.UploadWorkspaceEntryResponse": {
+      "fields": {
+        "deduplicated": {
+          "protoName": "deduplicated",
+          "type": {
+            "kind": "scalar",
+            "scalar": "bool"
+          }
+        },
+        "entry": {
+          "protoName": "entry",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WorkspaceEntry"
           }
         }
       }
@@ -2520,6 +3057,13 @@ export const protocolSchema = {
             "ref": "codex.remote.v1.WarningCode"
           }
         },
+        "managedUntilUnixMs": {
+          "protoName": "managed_until_unix_ms",
+          "type": {
+            "kind": "scalar",
+            "scalar": "int64"
+          }
+        },
         "message": {
           "protoName": "message",
           "type": {
@@ -2621,6 +3165,219 @@ export const protocolSchema = {
           }
         }
       }
+    },
+    "codex.remote.v1.WorkspaceAccessState": {
+      "fields": {
+        "activeAgentCount": {
+          "protoName": "active_agent_count",
+          "type": {
+            "kind": "scalar",
+            "scalar": "uint32"
+          }
+        },
+        "generation": {
+          "protoName": "generation",
+          "type": {
+            "kind": "scalar",
+            "scalar": "uint64"
+          }
+        },
+        "mutationStatus": {
+          "protoName": "mutation_status",
+          "type": {
+            "kind": "enum",
+            "ref": "codex.remote.v1.WorkspaceMutationStatus"
+          }
+        },
+        "observedAtUnixMs": {
+          "protoName": "observed_at_unix_ms",
+          "type": {
+            "kind": "scalar",
+            "scalar": "int64"
+          }
+        },
+        "quiescenceToken": {
+          "protoName": "quiescence_token",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.WorkspaceAccessStateUpdated": {
+      "fields": {
+        "accessState": {
+          "protoName": "access_state",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WorkspaceAccessState"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.WorkspaceCapabilities": {
+      "fields": {
+        "maxArchiveEntryCount": {
+          "protoName": "max_archive_entry_count",
+          "type": {
+            "kind": "scalar",
+            "scalar": "uint32"
+          }
+        },
+        "maxArchiveExpandedBytes": {
+          "protoName": "max_archive_expanded_bytes",
+          "type": {
+            "kind": "scalar",
+            "scalar": "uint64"
+          }
+        },
+        "maxInlineDownloadBytes": {
+          "protoName": "max_inline_download_bytes",
+          "type": {
+            "kind": "scalar",
+            "scalar": "uint64"
+          }
+        },
+        "maxInlineUploadBytes": {
+          "protoName": "max_inline_upload_bytes",
+          "type": {
+            "kind": "scalar",
+            "scalar": "uint64"
+          }
+        },
+        "maxTextFileBytes": {
+          "protoName": "max_text_file_bytes",
+          "type": {
+            "kind": "scalar",
+            "scalar": "uint64"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.WorkspaceEntry": {
+      "fields": {
+        "kind": {
+          "protoName": "kind",
+          "type": {
+            "kind": "enum",
+            "ref": "codex.remote.v1.WorkspaceEntryKind"
+          }
+        },
+        "modifiedAtUnixMs": {
+          "protoName": "modified_at_unix_ms",
+          "type": {
+            "kind": "scalar",
+            "scalar": "int64"
+          }
+        },
+        "name": {
+          "protoName": "name",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "relativePath": {
+          "protoName": "relative_path",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "revision": {
+          "protoName": "revision",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "sizeBytes": {
+          "protoName": "size_bytes",
+          "type": {
+            "kind": "scalar",
+            "scalar": "uint64"
+          }
+        },
+        "textEditable": {
+          "protoName": "text_editable",
+          "type": {
+            "kind": "scalar",
+            "scalar": "bool"
+          }
+        },
+        "textViewable": {
+          "protoName": "text_viewable",
+          "type": {
+            "kind": "scalar",
+            "scalar": "bool"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.WriteWorkspaceTextFileRequest": {
+      "fields": {
+        "codexId": {
+          "protoName": "codex_id",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "condition": {
+          "protoName": "condition",
+          "type": {
+            "kind": "enum",
+            "ref": "codex.remote.v1.WorkspaceWriteCondition"
+          }
+        },
+        "expectedQuiescenceToken": {
+          "protoName": "expected_quiescence_token",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "expectedRevision": {
+          "protoName": "expected_revision",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "relativePath": {
+          "protoName": "relative_path",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        },
+        "utf8Text": {
+          "protoName": "utf8_text",
+          "type": {
+            "kind": "scalar",
+            "scalar": "string"
+          }
+        }
+      }
+    },
+    "codex.remote.v1.WriteWorkspaceTextFileResponse": {
+      "fields": {
+        "deduplicated": {
+          "protoName": "deduplicated",
+          "type": {
+            "kind": "scalar",
+            "scalar": "bool"
+          }
+        },
+        "entry": {
+          "protoName": "entry",
+          "type": {
+            "kind": "message",
+            "ref": "codex.remote.v1.WorkspaceEntry"
+          }
+        }
+      }
     }
   },
   "enums": {
@@ -2684,10 +3441,24 @@ export const protocolSchema = {
       "ERROR_CODE_CODEX_NOT_FOUND",
       "ERROR_CODE_TURN_ALREADY_RUNNING",
       "ERROR_CODE_TURN_NOT_RUNNING",
+      "ERROR_CODE_CODEX_BUSY",
       "ERROR_CODE_APPROVAL_NOT_FOUND",
       "ERROR_CODE_APPROVAL_ALREADY_RESOLVED",
       "ERROR_CODE_USER_INPUT_REQUEST_NOT_FOUND",
-      "ERROR_CODE_USER_INPUT_ALREADY_RESOLVED"
+      "ERROR_CODE_USER_INPUT_ALREADY_RESOLVED",
+      "ERROR_CODE_WORKSPACE_BUSY",
+      "ERROR_CODE_WORKSPACE_PATH_INVALID",
+      "ERROR_CODE_WORKSPACE_PATH_OUTSIDE_ROOT",
+      "ERROR_CODE_WORKSPACE_ENTRY_NOT_FOUND",
+      "ERROR_CODE_WORKSPACE_ENTRY_TYPE_UNSUPPORTED",
+      "ERROR_CODE_WORKSPACE_TEXT_TOO_LARGE",
+      "ERROR_CODE_WORKSPACE_TEXT_NOT_UTF8",
+      "ERROR_CODE_WORKSPACE_REVISION_CONFLICT",
+      "ERROR_CODE_WORKSPACE_UPLOAD_TOO_LARGE",
+      "ERROR_CODE_WORKSPACE_DOWNLOAD_TOO_LARGE",
+      "ERROR_CODE_WORKSPACE_ARCHIVE_INVALID",
+      "ERROR_CODE_WORKSPACE_ARCHIVE_EXPANDED_TOO_LARGE",
+      "ERROR_CODE_WORKSPACE_ARCHIVE_TOO_MANY_ENTRIES"
     ],
     "codex.remote.v1.FileChangeKind": [
       "FILE_CHANGE_KIND_UNSPECIFIED",
@@ -2709,6 +3480,12 @@ export const protocolSchema = {
       "ITEM_STATUS_COMPLETED",
       "ITEM_STATUS_FAILED",
       "ITEM_STATUS_CANCELLED"
+    ],
+    "codex.remote.v1.ManagementState": [
+      "MANAGEMENT_STATE_UNSPECIFIED",
+      "MANAGEMENT_STATE_MANAGED",
+      "MANAGEMENT_STATE_EXPIRING_SOON",
+      "MANAGEMENT_STATE_UNMANAGED"
     ],
     "codex.remote.v1.OutputStream": [
       "OUTPUT_STREAM_UNSPECIFIED",
@@ -2749,7 +3526,8 @@ export const protocolSchema = {
       "WARNING_CODE_LIVE_SESSION_CONCURRENCY_RISK",
       "WARNING_CODE_HISTORY_IMPORT_INCOMPLETE",
       "WARNING_CODE_AUDIT_DEGRADED",
-      "WARNING_CODE_RUNTIME_RESTARTED"
+      "WARNING_CODE_RUNTIME_RESTARTED",
+      "WARNING_CODE_MANAGEMENT_EXPIRING_SOON"
     ],
     "codex.remote.v1.WatchMode": [
       "WATCH_MODE_UNSPECIFIED",
@@ -2762,6 +3540,34 @@ export const protocolSchema = {
       "WATCH_RESET_REASON_HOST_RESTARTED",
       "WATCH_RESET_REASON_CURSOR_UNAVAILABLE",
       "WATCH_RESET_REASON_CURSOR_INVALID"
+    ],
+    "codex.remote.v1.WorkspaceDownloadKind": [
+      "WORKSPACE_DOWNLOAD_KIND_UNSPECIFIED",
+      "WORKSPACE_DOWNLOAD_KIND_REGULAR_FILE",
+      "WORKSPACE_DOWNLOAD_KIND_ZIP_DIRECTORY"
+    ],
+    "codex.remote.v1.WorkspaceEntryKind": [
+      "WORKSPACE_ENTRY_KIND_UNSPECIFIED",
+      "WORKSPACE_ENTRY_KIND_REGULAR_FILE",
+      "WORKSPACE_ENTRY_KIND_DIRECTORY",
+      "WORKSPACE_ENTRY_KIND_SYMBOLIC_LINK",
+      "WORKSPACE_ENTRY_KIND_OTHER"
+    ],
+    "codex.remote.v1.WorkspaceMutationStatus": [
+      "WORKSPACE_MUTATION_STATUS_UNSPECIFIED",
+      "WORKSPACE_MUTATION_STATUS_ALLOWED",
+      "WORKSPACE_MUTATION_STATUS_BUSY"
+    ],
+    "codex.remote.v1.WorkspaceUploadKind": [
+      "WORKSPACE_UPLOAD_KIND_UNSPECIFIED",
+      "WORKSPACE_UPLOAD_KIND_REGULAR_FILE",
+      "WORKSPACE_UPLOAD_KIND_ZIP_DIRECTORY"
+    ],
+    "codex.remote.v1.WorkspaceWriteCondition": [
+      "WORKSPACE_WRITE_CONDITION_UNSPECIFIED",
+      "WORKSPACE_WRITE_CONDITION_CREATE_ONLY",
+      "WORKSPACE_WRITE_CONDITION_REPLACE_ONLY",
+      "WORKSPACE_WRITE_CONDITION_UPSERT"
     ]
   }
 };

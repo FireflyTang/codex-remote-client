@@ -9,9 +9,9 @@ source.
 
 | Field | Value |
 | --- | --- |
-| Release | `v1.0.0` |
-| Source commit | `b4f2e6c49961bf956f4a3887483965a3edc731db` |
-| Descriptor SHA-256 | `d2d155ba9e14d62a924c3c407f6c10be9e1eccaff5b5e1e4ddcdff264df7eee2` |
+| Release | `v1.1.2` |
+| Source commit | `f4e147fd6aba4571f2753d8d1864a4ab936b0db9` |
+| Descriptor SHA-256 | `6639fcaf3f91e2199f39916e5add55e5512b476463fd1105c06f662b77fa580a` |
 
 Go code imports generated types directly from the external module. The client
 contains no copied `.proto` files or generated Go bindings.

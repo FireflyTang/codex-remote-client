@@ -25,13 +25,33 @@ function isUnmaterializedHistoryError(error) {
     && /includeTurns is unavailable before first user message/i.test(message);
 }
 
+// ProtoJSON represents bytes as base64. Public workspace APIs accept that
+// wire form directly, or a Uint8Array supplied by a browser file picker.
+function protoJsonBytes(value) {
+  if (typeof value === "string") return value;
+  if (!(value instanceof Uint8Array)) throw new TypeError("workspace content must be a base64 string or Uint8Array");
+  let binary = "";
+  // Avoid a spread call whose argument list is too large for normal uploads.
+  for (let offset = 0; offset < value.length; offset += 0x8000) {
+    binary += String.fromCharCode(...value.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function emptyWorkspace() {
+  return {
+    root: "", accessState: null, directoriesByPath: {}, filesByPath: {}, openFile: null,
+    loading: false, error: null, generation: "0", revision: "",
+  };
+}
+
 function initialState(storage) {
   let drafts = {};
   try { drafts = JSON.parse(storage.get("codexRemote.drafts") || "{}"); } catch { /* ignore corrupt local preference */ }
   return {
     connection: { status: "disconnected", url: storage.get("codexRemote.url") || "ws://127.0.0.1:8765/connect", error: null, serverHello: null, hostInfo: null, runtimeInfo: null },
     codexes: [], selectedCodexId: storage.get("codexRemote.selectedCodexId") || "",
-    viewsByCodex: {}, historyByCodex: {}, draftsByCodex: drafts, watchByCodex: {}, rpcErrors: [],
+    viewsByCodex: {}, historyByCodex: {}, draftsByCodex: drafts, watchByCodex: {}, workspaceByCodex: {}, rpcErrors: [],
   };
 }
 
@@ -54,6 +74,12 @@ export function createCodexRemoteController(options = {}) {
   const entries = new Map();
   const watchFlights = new Map();
   const historyGenerations = new Map();
+  const workspaceRequestGenerations = new Map();
+  const openFileGenerationByCodex = new Map();
+  const workspaceLoading = new Map();
+  const forgottenCodexIds = new Set();
+  let codexRefreshGeneration = 0;
+  let explicitForegroundCodexIds = [];
   let unsubscribeTailnet = null;
 
   function publish(mutator) {
@@ -64,6 +90,7 @@ export function createCodexRemoteController(options = {}) {
   }
 
   function updateEntry(codexId, entry) {
+    if (forgottenCodexIds.has(codexId)) return;
     entries.set(codexId, entry);
     publish((next) => {
       next.viewsByCodex[codexId] = clone(entry.view);
@@ -76,10 +103,114 @@ export function createCodexRemoteController(options = {}) {
         if (index >= 0) next.codexes[index] = clone(entry.view.codex);
       }
     });
+    // RESET CurrentView is authoritative too: it can be newer than an
+    // in-flight GetWorkspace response after a Host restart.
+    if (entry.view?.workspaceAccessState) updateWorkspaceAccessState(codexId, entry.view.workspaceAccessState);
+  }
+
+  function retireCodexState(codexId) {
+    if (!codexId) return;
+    forgottenCodexIds.add(codexId);
+    entries.delete(codexId);
+    for (const key of watchFlights.keys()) if (key.endsWith(`\0${codexId}`)) watchFlights.delete(key);
+    historyGenerations.set(codexId, (historyGenerations.get(codexId) || 0) + 1);
+    openFileGenerationByCodex.set(codexId, (openFileGenerationByCodex.get(codexId) || 0) + 1);
+    workspaceLoading.delete(codexId);
+    for (const key of workspaceRequestGenerations.keys()) if (key.startsWith(`${codexId}\0`)) workspaceGeneration(key);
+  }
+
+  function removeCodexState(codexId) {
+    if (!codexId) return;
+    retireCodexState(codexId);
+    publish((next) => {
+      next.codexes = next.codexes.filter((codex) => codex.codexId !== codexId);
+      delete next.viewsByCodex[codexId]; delete next.watchByCodex[codexId];
+      delete next.workspaceByCodex[codexId]; delete next.historyByCodex[codexId]; delete next.draftsByCodex[codexId];
+      if (next.selectedCodexId === codexId) next.selectedCodexId = next.codexes[0]?.codexId || "";
+    });
+    storage.set("codexRemote.selectedCodexId", state.selectedCodexId);
+    storage.set("codexRemote.drafts", JSON.stringify(state.draftsByCodex));
+    syncForegroundCodexIds();
+  }
+
+  function getForegroundCodexIds() {
+    const ids = state.selectedCodexId ? [state.selectedCodexId, ...explicitForegroundCodexIds] : explicitForegroundCodexIds;
+    return [...new Set(ids.filter(Boolean))];
+  }
+
+  function syncForegroundCodexIds() {
+    transport?.setForegroundCodexIds?.(getForegroundCodexIds());
+  }
+
+  function workspaceGeneration(key) {
+    const generation = (workspaceRequestGenerations.get(key) || 0) + 1;
+    workspaceRequestGenerations.set(key, generation);
+    return generation;
+  }
+
+  function publishWorkspace(codexId, mutator) {
+    publish((next) => {
+      const workspace = clone(next.workspaceByCodex[codexId] || emptyWorkspace());
+      mutator(workspace);
+      next.workspaceByCodex[codexId] = workspace;
+    });
+  }
+
+  function updateWorkspaceAccessState(codexId, accessState) {
+    if (!accessState) return;
+    publishWorkspace(codexId, (workspace) => {
+      const current = workspace.accessState?.generation || "0";
+      if (BigInt(accessState.generation || "0") < BigInt(current)) return;
+      workspace.accessState = clone(accessState);
+      workspace.generation = accessState.generation || "0";
+    });
+  }
+
+  function assertWorkspaceResponse(operation, expected, actual) {
+    if (actual !== expected) throw new Error(`${operation} response does not match its request`);
+  }
+
+  async function workspaceRequest(codexId, requestKey, operation, payload, validate, apply) {
+    const key = `${codexId}\0${requestKey}`;
+    const generation = workspaceGeneration(key);
+    workspaceLoading.set(codexId, (workspaceLoading.get(codexId) || 0) + 1);
+    publishWorkspace(codexId, (workspace) => { workspace.loading = true; workspace.error = null; });
+    try {
+      const result = await rpc(operation, payload, { suppressErrorWhen: () => generation !== workspaceRequestGenerations.get(key) });
+      validate(result);
+      if (!forgottenCodexIds.has(codexId) && generation === workspaceRequestGenerations.get(key)) {
+        publishWorkspace(codexId, (workspace) => apply(workspace, result));
+      }
+      return result;
+    } catch (error) {
+      if (generation === workspaceRequestGenerations.get(key)) {
+        publishWorkspace(codexId, (workspace) => { workspace.error = error.message; });
+      }
+      throw error;
+    } finally {
+      const pending = Math.max(0, (workspaceLoading.get(codexId) || 1) - 1);
+      if (pending) workspaceLoading.set(codexId, pending); else workspaceLoading.delete(codexId);
+      // Loading is an aggregate across resources. Even a stale request must
+      // publish its decrement or a newer request that already completed can
+      // leave the workspace spinner stuck forever.
+      if (!forgottenCodexIds.has(codexId)) publishWorkspace(codexId, (workspace) => { workspace.loading = pending > 0; });
+    }
+  }
+
+  function applyWorkspaceEntry(workspace, entry, utf8Text) {
+    if (!entry) return;
+    workspace.filesByPath ||= {};
+    workspace.filesByPath[entry.relativePath] = utf8Text === undefined
+      ? { entry: clone(entry) } : { entry: clone(entry), utf8Text };
+    for (const directory of Object.values(workspace.directoriesByPath || {})) {
+      const index = (directory.entries || []).findIndex((old) => old.relativePath === entry.relativePath);
+      if (index >= 0) directory.entries[index] = clone(entry);
+    }
   }
 
   function onEvent(event, hostRunId) {
     try {
+      if (event?.codexForgotten) { removeCodexState(event.codexId); return; }
       const entry = applyEvent(entries.get(event.codexId), event, hostRunId);
       updateEntry(event.codexId, entry);
       if (event.turnUpdated && event.turnUpdated.status !== "TURN_STATUS_RUNNING") {
@@ -126,6 +257,7 @@ export function createCodexRemoteController(options = {}) {
         next.connection.runtimeInfo = clone(hello.runtime); next.connection.error = null;
       });
       connectionGeneration += 1;
+      syncForegroundCodexIds();
       await restore();
     } catch (error) {
       instance.close(error);
@@ -197,6 +329,7 @@ export function createCodexRemoteController(options = {}) {
     async selectCodex(codexId) {
       publish((next) => { next.selectedCodexId = codexId; });
       storage.set("codexRemote.selectedCodexId", codexId);
+      syncForegroundCodexIds();
       if (state.connection.status === "connected" && codexId) {
         await api.watchCodex(codexId);
         await api.refreshHistory(codexId);
@@ -204,13 +337,44 @@ export function createCodexRemoteController(options = {}) {
     },
     getHost() { return rpc("getHost", {}); },
     async refreshCodexes(page = {}) {
-      const result = await rpc("listCodexes", { page: { pageSize: page.pageSize || 100, ...(page.pageToken ? { pageToken: page.pageToken } : {}) } });
+      const generation = ++codexRefreshGeneration;
+      const pageSize = page.pageSize || 100;
+      const explicitPage = Boolean(page.pageToken);
+      const codexes = [];
+      const seenTokens = new Set();
+      let pageToken = page.pageToken || "";
+      let lastResult = null;
+      do {
+        if (pageToken && seenTokens.has(pageToken)) throw new Error("ListCodexes returned a repeated page token");
+        if (pageToken) seenTokens.add(pageToken);
+        lastResult = await rpc("listCodexes", { page: { pageSize, ...(pageToken ? { pageToken } : {}) } }, {
+          suppressErrorWhen: () => generation !== codexRefreshGeneration,
+        });
+        codexes.push(...(lastResult.codexes || []));
+        pageToken = lastResult.page?.nextPageToken || "";
+      } while (!explicitPage && pageToken);
+      if (generation !== codexRefreshGeneration) return { codexes, page: lastResult?.page || {} };
+      // An explicit caller page is a partial view, so it must never evict
+      // state.  The default path starts from page one and consumes every page.
+      if (explicitPage) return { codexes, page: lastResult?.page || {} };
+      const authoritativeIds = new Set(codexes.map((codex) => codex.codexId));
+      const staleIds = new Set([
+        ...entries.keys(), ...Object.keys(state.viewsByCodex), ...Object.keys(state.watchByCodex),
+        ...Object.keys(state.workspaceByCodex), ...Object.keys(state.historyByCodex), ...Object.keys(state.draftsByCodex),
+      ]);
+      for (const codexId of staleIds) if (!authoritativeIds.has(codexId)) retireCodexState(codexId);
+      for (const codexId of authoritativeIds) forgottenCodexIds.delete(codexId);
       publish((next) => {
-        next.codexes = clone(result.codexes || []);
+        next.codexes = clone(codexes);
+        for (const codexId of staleIds) if (!authoritativeIds.has(codexId)) {
+          delete next.viewsByCodex[codexId]; delete next.watchByCodex[codexId];
+          delete next.workspaceByCodex[codexId]; delete next.historyByCodex[codexId]; delete next.draftsByCodex[codexId];
+        }
         if (!next.selectedCodexId || !next.codexes.some((codex) => codex.codexId === next.selectedCodexId)) next.selectedCodexId = next.codexes[0]?.codexId || "";
       });
       storage.set("codexRemote.selectedCodexId", state.selectedCodexId);
-      return result;
+      syncForegroundCodexIds();
+      return { codexes, page: lastResult?.page || {} };
     },
     async refreshHistory(codexId, page = {}) {
       const generation = (historyGenerations.get(codexId) || 0) + 1;
@@ -267,7 +431,7 @@ export function createCodexRemoteController(options = {}) {
           updateEntry(codexId, entry);
           return entry.view;
         } catch (error) {
-          publish((next) => { next.watchByCodex[codexId] = { ...(next.watchByCodex[codexId] || {}), status: "error", error: error.message }; });
+          if (!forgottenCodexIds.has(codexId)) publish((next) => { next.watchByCodex[codexId] = { ...(next.watchByCodex[codexId] || {}), status: "error", error: error.message }; });
           throw error;
         }
       })();
@@ -282,6 +446,101 @@ export function createCodexRemoteController(options = {}) {
       const entry = entries.get(codexId);
       if (entry) { entry.watched = false; updateEntry(codexId, entry); }
       return result;
+    },
+    async unmanageCodex(codexId) {
+      const result = await rpc("unmanageCodex", { codexId });
+      assertWorkspaceResponse("unmanageCodex", codexId, result.codex?.codexId);
+      if (result.codex) {
+        publish((next) => {
+          const index = next.codexes.findIndex((codex) => codex.codexId === codexId);
+          if (index >= 0) next.codexes[index] = clone(result.codex);
+          if (next.viewsByCodex[codexId]?.codex) next.viewsByCodex[codexId].codex = clone(result.codex);
+        });
+        const entry = entries.get(codexId);
+        if (entry?.view?.codex) { entry.view.codex = clone(result.codex); updateEntry(codexId, entry); }
+      }
+      return result;
+    },
+    async renameCodex(codexId, title) {
+      const result = await rpc("renameCodex", { codexId, title });
+      assertWorkspaceResponse("renameCodex", codexId, result.codex?.codexId);
+      assertWorkspaceResponse("renameCodex", title, result.codex?.title);
+      if (result.codex) {
+        publish((next) => {
+          const index = next.codexes.findIndex((codex) => codex.codexId === codexId);
+          if (index >= 0) next.codexes[index] = clone(result.codex);
+          if (next.viewsByCodex[codexId]?.codex) next.viewsByCodex[codexId].codex = clone(result.codex);
+        });
+        const entry = entries.get(codexId);
+        if (entry?.view?.codex) { entry.view.codex = clone(result.codex); updateEntry(codexId, entry); }
+      }
+      return result;
+    },
+    async forgetCodex(codexId) {
+      const result = await rpc("forgetCodex", { codexId });
+      assertWorkspaceResponse("forgetCodex", codexId, result.codexId);
+      removeCodexState(codexId);
+      return result;
+    },
+    getWorkspace(codexId) {
+      return workspaceRequest(codexId, "access", "getWorkspace", { codexId }, (result) => assertWorkspaceResponse("getWorkspace", codexId, result.codexId), (workspace, result) => {
+        workspace.root = result.workspaceRoot || "";
+        if (result.accessState) {
+          if (BigInt(result.accessState.generation || "0") >= BigInt(workspace.accessState?.generation || "0")) {
+            workspace.accessState = clone(result.accessState);
+            workspace.generation = result.accessState.generation || "0";
+          }
+        }
+      });
+    },
+    listWorkspaceEntries(codexId, relativeDirectory = "", page = {}) {
+      return workspaceRequest(codexId, `directory:${relativeDirectory}`, "listWorkspaceEntries", {
+        codexId, relativeDirectory,
+        page: { pageSize: page.pageSize || 100, ...(page.pageToken ? { pageToken: page.pageToken } : {}) },
+      }, (result) => {
+        assertWorkspaceResponse("listWorkspaceEntries", codexId, result.codexId);
+        if (result.relativeDirectory === undefined && relativeDirectory === "") result.relativeDirectory = "";
+        assertWorkspaceResponse("listWorkspaceEntries", relativeDirectory, result.relativeDirectory);
+      }, (workspace, result) => {
+        workspace.directoriesByPath[result.relativeDirectory ?? relativeDirectory] = {
+          entries: clone(result.entries || []), page: clone(result.page || {}),
+        };
+      });
+    },
+    readWorkspaceTextFile(codexId, relativePath) {
+      const openGeneration = (openFileGenerationByCodex.get(codexId) || 0) + 1;
+      openFileGenerationByCodex.set(codexId, openGeneration);
+      return workspaceRequest(codexId, `file:${relativePath}`, "readWorkspaceTextFile", { codexId, relativePath }, (result) => assertWorkspaceResponse("readWorkspaceTextFile", relativePath, result.entry?.relativePath), (workspace, result) => {
+        applyWorkspaceEntry(workspace, result.entry, result.utf8Text || "");
+        if (openGeneration !== openFileGenerationByCodex.get(codexId)) return;
+        workspace.openFile = { entry: clone(result.entry), utf8Text: result.utf8Text || "" };
+        workspace.revision = result.entry?.revision || "";
+      });
+    },
+    writeWorkspaceTextFile({ codexId, relativePath, utf8Text, expectedRevision = "", expectedQuiescenceToken, condition }) {
+      return workspaceRequest(codexId, `write:${relativePath}`, "writeWorkspaceTextFile", {
+        codexId, relativePath, utf8Text, expectedRevision, condition,
+        ...(expectedQuiescenceToken === undefined ? {} : { expectedQuiescenceToken }),
+      }, (result) => assertWorkspaceResponse("writeWorkspaceTextFile", relativePath, result.entry?.relativePath), (workspace, result) => {
+        applyWorkspaceEntry(workspace, result.entry, utf8Text);
+        workspace.revision = result.entry?.revision || workspace.revision;
+        if (workspace.openFile?.entry?.relativePath === result.entry?.relativePath) workspace.openFile = { entry: clone(result.entry), utf8Text };
+      });
+    },
+    uploadWorkspaceEntry({ codexId, destinationPath, kind, content, expectedQuiescenceToken }) {
+      return workspaceRequest(codexId, `upload:${destinationPath}`, "uploadWorkspaceEntry", {
+        codexId, destinationPath, kind, content: protoJsonBytes(content), expectedQuiescenceToken,
+      }, (result) => assertWorkspaceResponse("uploadWorkspaceEntry", destinationPath, result.entry?.relativePath), (workspace, result) => { applyWorkspaceEntry(workspace, result.entry); workspace.revision = result.entry?.revision || workspace.revision; });
+    },
+    downloadWorkspaceEntry(codexId, relativePath) {
+      return workspaceRequest(codexId, `download:${relativePath}`, "downloadWorkspaceEntry", { codexId, relativePath }, (result) => assertWorkspaceResponse("downloadWorkspaceEntry", relativePath, result.entry?.relativePath), (workspace, result) => {
+        applyWorkspaceEntry(workspace, result.entry);
+      });
+    },
+    getForegroundCodexIds,
+    setForegroundCodexIds(codexIds) {
+      explicitForegroundCodexIds = [...new Set((codexIds || []).filter((id) => typeof id === "string" && id))];
+      syncForegroundCodexIds();
     },
     listDirectories(parentPath = "", page = {}) {
       return rpc("listDirectories", { parentPath, page: { pageSize: page.pageSize || 100, ...(page.pageToken ? { pageToken: page.pageToken } : {}) } });

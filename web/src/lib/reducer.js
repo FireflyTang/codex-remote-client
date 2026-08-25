@@ -295,6 +295,14 @@ export function applyEvent(entry, rawEvent, hostRunId) {
     view.codex ||= { codexId: rawEvent.codexId };
     view.codex.warnings ||= [];
     view.codex.warnings.push(clone(rawEvent.warningRaised.warning));
+  } else if (kind === "workspaceAccessStateUpdated") {
+    const accessState = rawEvent.workspaceAccessStateUpdated?.accessState;
+    if (!accessState) throw new Error("empty workspace access state update");
+    // Access generations are monotonic independently of the event sequence.
+    // Keep the newest state should a Host ever replay a duplicate transition.
+    if (!view.workspaceAccessState || seq(accessState.generation) >= seq(view.workspaceAccessState.generation)) {
+      view.workspaceAccessState = clone(accessState);
+    }
   } else throw new Error("unsupported event payload");
   out.cursor = { eventSeq: rawEvent.eventSeq, hostRunId };
   view.headEventSeq = rawEvent.eventSeq;

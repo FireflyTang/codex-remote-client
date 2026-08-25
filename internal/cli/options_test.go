@@ -53,3 +53,14 @@ func TestPrepareAppliesExplicitRequestIDBeforeNetwork(t *testing.T) {
 		t.Fatalf("request id=%q", prepared.Request.GetRequestId())
 	}
 }
+
+func TestPrepareRetainsDownloadOutputFileBeforeNetwork(t *testing.T) {
+	inv, err := Parse([]string{"--host", "devbox", "download-workspace-entry", "--codex-id", "c", "--path", "remote.bin", "--output-file=/tmp/local.bin"}, new(bytes.Buffer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := Prepare(inv, new(bytes.Buffer))
+	if err != nil || prepared.OutputFile != "/tmp/local.bin" || prepared.Request.GetDownloadWorkspaceEntry() == nil {
+		t.Fatalf("prepared=%+v err=%v", prepared, err)
+	}
+}

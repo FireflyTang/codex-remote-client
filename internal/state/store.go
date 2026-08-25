@@ -203,6 +203,10 @@ func (s *Store) Apply(event *remotev1.Event, hostRunID string) error {
 	if event.EventSeq != e.cursor.EventSeq+1 {
 		return fmt.Errorf("%w: got %d after %d", ErrEventGap, event.EventSeq, e.cursor.EventSeq)
 	}
+	if event.GetCodexForgotten() != nil {
+		delete(s.entries, event.CodexId)
+		return nil
+	}
 	if e.view == nil {
 		e.view = &remotev1.CurrentView{}
 	}
@@ -292,6 +296,14 @@ func applyLocked(e *entry, event *remotev1.Event) error {
 			v.Codex = &remotev1.Codex{}
 		}
 		v.Codex.Warnings = append(v.Codex.Warnings, proto.Clone(body.WarningRaised.Warning).(*remotev1.Warning))
+	case *remotev1.Event_WorkspaceAccessStateUpdated:
+		if body.WorkspaceAccessStateUpdated == nil || body.WorkspaceAccessStateUpdated.AccessState == nil {
+			return fmt.Errorf("%w: empty workspace access state update", ErrInvalidEvent)
+		}
+		candidate := body.WorkspaceAccessStateUpdated.AccessState
+		if v.WorkspaceAccessState == nil || candidate.Generation >= v.WorkspaceAccessState.Generation {
+			v.WorkspaceAccessState = proto.Clone(candidate).(*remotev1.WorkspaceAccessState)
+		}
 	default:
 		return fmt.Errorf("%w: unsupported event payload", ErrInvalidEvent)
 	}

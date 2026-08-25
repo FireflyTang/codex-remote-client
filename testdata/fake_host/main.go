@@ -128,6 +128,18 @@ func (f *fixture) connect(w http.ResponseWriter, r *http.Request) {
 		_ = c.Close(websocket.StatusPolicyViolation, "ClientHello required")
 		return
 	}
+	var clientHello struct {
+		ProtocolVersion struct {
+			Major uint32 `json:"major"`
+			Minor uint32 `json:"minor"`
+			Patch uint32 `json:"patch"`
+		} `json:"protocolVersion"`
+	}
+	if json.Unmarshal(first["clientHello"], &clientHello) != nil || clientHello.ProtocolVersion.Major != 1 || clientHello.ProtocolVersion.Minor != 1 || clientHello.ProtocolVersion.Patch != 2 {
+		_ = p.write(closeFrame("CLOSE_CODE_PROTOCOL_VERSION_UNSUPPORTED", "Host protocol must be exactly 1.1.2", false))
+		_ = c.Close(websocket.StatusPolicyViolation, "Host protocol must be exactly 1.1.2")
+		return
+	}
 	if f.mode == "invalid-frame" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -258,6 +270,38 @@ func (f *fixture) handleRequest(p *peer, raw json.RawMessage) {
 		payload = map[string]any{"approval": approval("APPROVAL_STATUS_ALLOWED"), "deduplicated": duplicate}
 	case "respondUserInput":
 		payload = map[string]any{"request": userInput(true), "deduplicated": duplicate}
+	case "unmanageCodex":
+		payload = map[string]any{"codex": unmanagedCodex(), "deduplicated": duplicate}
+	case "renameCodex":
+		var rename struct {
+			CodexID string `json:"codexId"`
+			Title   string `json:"title"`
+		}
+		_ = json.Unmarshal(req[typeName], &rename)
+		updated := codex()
+		updated["codexId"] = rename.CodexID
+		updated["title"] = rename.Title
+		payload = map[string]any{"codex": updated, "deduplicated": duplicate}
+	case "forgetCodex":
+		var forget struct {
+			CodexID string `json:"codexId"`
+		}
+		_ = json.Unmarshal(req[typeName], &forget)
+		payload = map[string]any{"codexId": forget.CodexID, "deduplicated": duplicate}
+	case "getWorkspace":
+		payload = map[string]any{"codexId": "codex-1", "workspaceRoot": "/work/demo", "accessState": workspaceAccess()}
+	case "listWorkspaceEntries":
+		payload = map[string]any{"codexId": "codex-1", "relativeDirectory": "", "entries": []any{workspaceEntry("README.md", "README.md", 20, "rev-readme-1"), workspaceDirectory("src", "rev-src-1")}, "page": map[string]any{}}
+	case "readWorkspaceTextFile":
+		payload = map[string]any{"entry": workspaceEntry("README.md", "README.md", 20, "rev-readme-1"), "utf8Text": "# Fixture workspace\n"}
+	case "writeWorkspaceTextFile":
+		payload = map[string]any{"entry": workspaceEntry("notes.txt", "notes.txt", 5, "rev-notes-2"), "deduplicated": duplicate}
+	case "uploadWorkspaceEntry":
+		payload = map[string]any{"entry": workspaceEntry("upload.txt", "upload.txt", 4, "rev-upload-2"), "deduplicated": duplicate}
+	case "downloadWorkspaceEntry":
+		// Deliberately non-text bytes: the real CLI --output-file path must not
+		// accidentally stringify or base64-write a download response.
+		payload = map[string]any{"entry": workspaceEntry("README.md", "README.md", 4, "rev-readme-1"), "kind": "WORKSPACE_DOWNLOAD_KIND_REGULAR_FILE", "filename": "README.bin", "content": "AP+AQQ=="}
 	default:
 		_ = p.write(response(id, "error", map[string]any{"code": "ERROR_CODE_INVALID_REQUEST", "message": "unsupported request", "retryable": false}))
 		return
@@ -428,7 +472,7 @@ func requestType(req map[string]json.RawMessage) string {
 func serverHello(id int, runID string) map[string]any {
 	return map[string]any{"serverHello": map[string]any{
 		"connectionId": fmt.Sprintf("fake-connection-%d", id), "hostId": "fake-host", "hostRunId": runID,
-		"protocolVersion": map[string]any{"major": 1}, "hostVersion": "fake/1.0", "hostStatus": "HOST_STATUS_READY",
+		"protocolVersion": map[string]any{"major": 1, "minor": 1, "patch": 2}, "hostVersion": "fake/1.1.2", "hostStatus": "HOST_STATUS_READY",
 		"runtime":      map[string]any{"status": "RUNTIME_STATUS_READY", "codexVersion": "fake", "appServerVersion": "fake", "startedAtUnixMs": ms()},
 		"capabilities": capabilities(), "heartbeatIntervalMs": "250", "connectionTimeoutMs": "3000", "maxFrameBytes": "4194304",
 	}}
@@ -439,15 +483,33 @@ func closeFrame(code, message string, reconnect bool) map[string]any {
 }
 
 func hostInfo() map[string]any {
-	return map[string]any{"hostId": "fake-host", "name": "Fixture Host", "status": "HOST_STATUS_READY", "hostVersion": "fake/1.0", "runtime": map[string]any{"status": "RUNTIME_STATUS_READY", "codexVersion": "fake", "appServerVersion": "fake"}, "startedAtUnixMs": ms()}
+	return map[string]any{"hostId": "fake-host", "name": "Fixture Host", "status": "HOST_STATUS_READY", "hostVersion": "fake/1.1.2", "runtime": map[string]any{"status": "RUNTIME_STATUS_READY", "codexVersion": "fake", "appServerVersion": "fake"}, "startedAtUnixMs": ms()}
 }
 
 func capabilities() map[string]any {
-	return map[string]any{"featureIds": []string{"watch", "approval", "user-input"}, "models": []string{"gpt-test"}, "modes": []string{"default", "plan"}, "approvalPolicies": []string{"on-request"}, "sessionSourceKinds": []string{"rollout"}, "maxWatchesPerConnection": 8, "maxPageSize": 100}
+	return map[string]any{"featureIds": []string{"watch", "approval", "user-input", "management-lease", "workspace"}, "models": []string{"gpt-test"}, "modes": []string{"default", "plan"}, "approvalPolicies": []string{"on-request"}, "sessionSourceKinds": []string{"rollout"}, "maxWatchesPerConnection": 8, "maxPageSize": 100, "workspace": map[string]any{"maxTextFileBytes": "65536", "maxInlineUploadBytes": "32768", "maxInlineDownloadBytes": "32768", "maxArchiveExpandedBytes": "131072", "maxArchiveEntryCount": 20}}
 }
 
 func codex() map[string]any {
-	return map[string]any{"codexId": "codex-1", "threadId": "thread-1", "cwd": "/work/demo", "title": "Demo Codex", "origin": "CODEX_ORIGIN_REMOTE_CREATED", "status": "CODEX_STATUS_RUNNING", "activeTurnId": "turn-live", "createdAtUnixMs": ms(), "lastActivityAtUnixMs": ms()}
+	return map[string]any{"codexId": "codex-1", "threadId": "thread-1", "cwd": "/work/demo", "title": "Demo Codex", "origin": "CODEX_ORIGIN_REMOTE_CREATED", "status": "CODEX_STATUS_RUNNING", "activeTurnId": "turn-live", "createdAtUnixMs": ms(), "lastActivityAtUnixMs": ms(), "managementState": "MANAGEMENT_STATE_MANAGED", "managedUntilUnixMs": fmt.Sprint(time.Now().Add(120 * time.Minute).UnixMilli())}
+}
+
+func unmanagedCodex() map[string]any {
+	c := codex()
+	c["status"] = "CODEX_STATUS_IDLE"
+	c["activeTurnId"] = ""
+	c["managementState"] = "MANAGEMENT_STATE_UNMANAGED"
+	c["managedUntilUnixMs"] = "0"
+	return c
+}
+func workspaceAccess() map[string]any {
+	return map[string]any{"mutationStatus": "WORKSPACE_MUTATION_STATUS_ALLOWED", "activeAgentCount": 0, "quiescenceToken": "q-1", "observedAtUnixMs": ms(), "generation": "1"}
+}
+func workspaceEntry(path, name string, size uint64, revision string) map[string]any {
+	return map[string]any{"relativePath": path, "name": name, "kind": "WORKSPACE_ENTRY_KIND_REGULAR_FILE", "sizeBytes": fmt.Sprint(size), "modifiedAtUnixMs": ms(), "revision": revision, "textViewable": true, "textEditable": true}
+}
+func workspaceDirectory(path, revision string) map[string]any {
+	return map[string]any{"relativePath": path, "name": path, "kind": "WORKSPACE_ENTRY_KIND_DIRECTORY", "sizeBytes": "0", "modifiedAtUnixMs": ms(), "revision": revision}
 }
 
 func currentView() map[string]any {

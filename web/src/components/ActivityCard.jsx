@@ -11,8 +11,13 @@ export const enumTail = (value) => String(value || "").toLowerCase().split("_").
 const field = (value, camel, snake) => value?.[camel] ?? value?.[snake];
 const itemId = (item, index = 0) => item?.itemId || item?.item_id || `item-${index}`;
 
-export function MarkdownContent({ children, className = "" }) {
-  return <div className={`prose markdown-content ${className}`.trim()}><ReactMarkdown remarkPlugins={[remarkGfm]}>{String(children || "")}</ReactMarkdown></div>;
+export function MarkdownContent({ children, className = "", onWorkspaceLink, classifyLink }) {
+  const Link = ({ href = "", children: linkChildren }) => {
+    const kind = classifyLink?.(href) || "external";
+    const intercept = kind === "workspace" || kind === "outside";
+    return <a href={href} target={kind === "external" ? "_blank" : undefined} rel={kind === "external" ? "noopener noreferrer" : undefined} onClick={(event) => { if (intercept) { event.preventDefault(); onWorkspaceLink?.(href); } }}>{linkChildren}</a>;
+  };
+  return <div className={`prose markdown-content ${className}`.trim()}><ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: Link }}>{String(children || "")}</ReactMarkdown></div>;
 }
 
 export function activityKind(item) {

@@ -3,7 +3,7 @@ module github.com/FireflyTang/codex-remote-client
 go 1.26.6
 
 require (
-	github.com/FireflyTang/codex-remote-protocol v1.0.0
+	github.com/FireflyTang/codex-remote-protocol v1.1.2
 	github.com/coder/websocket v1.8.15
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	google.golang.org/protobuf v1.36.11

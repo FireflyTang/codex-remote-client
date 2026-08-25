@@ -4,7 +4,10 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -17,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
@@ -41,25 +45,38 @@ func (p *peer) send(value any) error {
 }
 
 type fixture struct {
-	mu             sync.Mutex
-	hostRun        int
-	connection     int
-	peers          map[int]*peer
-	codexes        map[string]map[string]any
-	heads          map[string]uint64
-	events         map[string][]map[string]any
-	watches        map[int]map[string]bool
-	requests       []map[string]any
-	watchLog       []map[string]any
-	clientHello    []map[string]any
-	pongs          int
-	nextError      string
-	historyErrors  map[string]string
-	materialized   map[string]bool
-	firstPrompts   map[string]string
-	historyHandoff map[string]historyHandoff
-	historyReplies map[string]int
-	terminalTurns  map[string]map[string]any
+	mu               sync.Mutex
+	hostRun          int
+	connection       int
+	peers            map[int]*peer
+	codexes          map[string]map[string]any
+	heads            map[string]uint64
+	events           map[string][]map[string]any
+	watches          map[int]map[string]bool
+	requests         []map[string]any
+	watchLog         []map[string]any
+	clientHello      []map[string]any
+	pongs            int
+	foregroundPongs  [][]string
+	forgottenWatches []map[string]any
+	nextError        string
+	historyErrors    map[string]string
+	materialized     map[string]bool
+	firstPrompts     map[string]string
+	historyHandoff   map[string]historyHandoff
+	historyReplies   map[string]int
+	terminalTurns    map[string]map[string]any
+	workspaces       map[string]*workspaceFixture
+}
+
+// workspaceFixture deliberately models the protocol concurrency boundary: reads
+// are available while an agent runs, but every mutation must carry the current
+// quiescence token and revision.
+type workspaceFixture struct {
+	access  map[string]any
+	entries map[string]map[string]any
+	text    map[string]string
+	bytes   map[string][]byte
 }
 
 type historyHandoff struct {
@@ -88,6 +105,9 @@ func main() {
 	mux.HandleFunc("/admin/history-error", f.adminHistoryError)
 	mux.HandleFunc("/admin/history-handoff", f.adminHistoryHandoff)
 	mux.HandleFunc("/admin/emit-warning-noise", f.adminEmitWarningNoise)
+	mux.HandleFunc("/admin/management", f.adminManagement)
+	mux.HandleFunc("/admin/workspace-access", f.adminWorkspaceAccess)
+	mux.HandleFunc("/admin/ping", f.adminPing)
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	if *webRoot != "" {
 		root, err := filepath.Abs(*webRoot)
@@ -107,8 +127,12 @@ func newFixture() *fixture {
 	return &fixture{
 		hostRun: 1, peers: map[int]*peer{}, watches: map[int]map[string]bool{}, heads: map[string]uint64{"codex-alpha": 0, "codex-beta": 0}, events: map[string][]map[string]any{}, historyErrors: map[string]string{}, materialized: map[string]bool{"codex-alpha": true, "codex-beta": true}, firstPrompts: map[string]string{}, historyHandoff: map[string]historyHandoff{}, historyReplies: map[string]int{}, terminalTurns: map[string]map[string]any{},
 		codexes: map[string]map[string]any{
-			"codex-alpha": codex("codex-alpha", "Alpha workspace", "/work/alpha", "CODEX_STATUS_IDLE", ms()),
-			"codex-beta":  codex("codex-beta", "Beta approvals", "/work/beta", "CODEX_STATUS_WAITING_FOR_APPROVAL", msOffset(-1000)),
+			"codex-alpha": managedCodex("codex-alpha", "Alpha workspace", "/work/alpha", "CODEX_STATUS_IDLE", "MANAGEMENT_STATE_MANAGED", ms()),
+			"codex-beta":  managedCodex("codex-beta", "Beta approvals", "/work/beta", "CODEX_STATUS_WAITING_FOR_APPROVAL", "MANAGEMENT_STATE_EXPIRING_SOON", msOffset(-1000)),
+		},
+		workspaces: map[string]*workspaceFixture{
+			"codex-alpha": newWorkspaceFixture("ALLOWED", 1),
+			"codex-beta":  newWorkspaceFixture("BUSY", 4),
 		},
 	}
 }
@@ -150,8 +174,14 @@ func (f *fixture) connect(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal(raw, &first) != nil || first["clientHello"] == nil {
 		return
 	}
+	hello, _ := first["clientHello"].(map[string]any)
+	if uint64Value(mapValue(hello, "protocolVersion", "minor")) != 1 || uint64Value(mapValue(hello, "protocolVersion", "major")) != 1 || uint64Value(mapValue(hello, "protocolVersion", "patch")) != 2 {
+		_ = p.send(map[string]any{"close": map[string]any{"code": "CLOSE_CODE_PROTOCOL_VERSION_UNSUPPORTED", "message": "Host protocol must be exactly 1.1.2", "reconnectAllowed": false}})
+		_ = c.Close(websocket.StatusPolicyViolation, "Host protocol must be exactly 1.1.2")
+		return
+	}
 	f.mu.Lock()
-	f.clientHello = append(f.clientHello, cloneMap(first["clientHello"].(map[string]any)))
+	f.clientHello = append(f.clientHello, cloneMap(hello))
 	f.mu.Unlock()
 	if err := p.send(serverHello(connectionID, run)); err != nil {
 		return
@@ -171,9 +201,37 @@ func (f *fixture) connect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if frame["pong"] != nil {
+			var pong map[string]any
+			_ = json.Unmarshal(frame["pong"], &pong)
+			updates := []struct {
+				id    string
+				codex map[string]any
+			}{}
 			f.mu.Lock()
 			f.pongs++
+			foreground := []string{}
+			for _, rawID := range sliceValue(pong["foregroundCodexIds"]) {
+				id, _ := rawID.(string)
+				if id != "" {
+					foreground = append(foreground, id)
+				}
+				if c := f.codexes[id]; c != nil && c["managementState"] != "MANAGEMENT_STATE_UNMANAGED" {
+					before := fmt.Sprint(c["managedUntilUnixMs"])
+					c["managementState"] = "MANAGEMENT_STATE_MANAGED"
+					c["managedUntilUnixMs"] = msOffset(120 * 60 * 1000)
+					if before != c["managedUntilUnixMs"] || c["managementState"] != "MANAGEMENT_STATE_MANAGED" {
+						updates = append(updates, struct {
+							id    string
+							codex map[string]any
+						}{id, cloneMap(c)})
+					}
+				}
+			}
+			f.foregroundPongs = append(f.foregroundPongs, foreground)
 			f.mu.Unlock()
+			for _, update := range updates {
+				f.broadcast(update.id, map[string]any{"codexUpdated": map[string]any{"codex": update.codex}}, nil)
+			}
 			continue
 		}
 		if frame["request"] != nil {
@@ -242,18 +300,20 @@ func (f *fixture) handleRequest(connectionID int, p *peer, raw json.RawMessage) 
 		}
 		result = map[string]any{"normalizedCwd": cwd, "sessions": sessionCandidates(cwd), "page": map[string]any{}}
 	case "createCodex":
-		created := codex("codex-created", text(payload["title"], "Created from browser"), text(payload["cwd"], "/work/new-project"), "CODEX_STATUS_IDLE", ms())
+		created := managedCodex("codex-created", text(payload["title"], "Created from browser"), text(payload["cwd"], "/work/new-project"), "CODEX_STATUS_IDLE", "MANAGEMENT_STATE_MANAGED", ms())
 		f.mu.Lock()
 		f.codexes["codex-created"] = created
 		f.heads["codex-created"] = 0
 		f.materialized["codex-created"] = false
+		f.workspaces["codex-created"] = newWorkspaceFixture("ALLOWED", 1)
 		f.mu.Unlock()
 		result = map[string]any{"codex": cloneMap(created), "directoryCreated": true, "deduplicated": false}
 	case "importSession":
-		created := codex("codex-imported", "Recovered native session", "/work/import", "CODEX_STATUS_IDLE", ms())
+		created := managedCodex("codex-imported", "Recovered native session", "/work/import", "CODEX_STATUS_IDLE", "MANAGEMENT_STATE_MANAGED", ms())
 		f.mu.Lock()
 		f.codexes["codex-imported"] = created
 		f.heads["codex-imported"] = 0
+		f.workspaces["codex-imported"] = newWorkspaceFixture("ALLOWED", 1)
 		f.mu.Unlock()
 		result = map[string]any{"codex": cloneMap(created), "alreadyManaged": false, "historyComplete": true, "deduplicated": false}
 	case "watchCodex":
@@ -311,6 +371,17 @@ func (f *fixture) handleRequest(connectionID int, p *peer, raw json.RawMessage) 
 		result = map[string]any{"history": map[string]any{"codexId": id, "turns": turns, "page": map[string]any{}, "historyComplete": !historyIncomplete, "completeness": completeness(historyIncomplete, reason)}}
 	case "startTurn":
 		id := text(payload["codexId"], "codex-alpha")
+		f.mu.Lock()
+		var restored map[string]any
+		if c := f.codexes[id]; c != nil && c["managementState"] == "MANAGEMENT_STATE_UNMANAGED" {
+			c["managementState"] = "MANAGEMENT_STATE_MANAGED"
+			c["managedUntilUnixMs"] = msOffset(120 * 60 * 1000)
+			restored = cloneMap(c)
+		}
+		f.mu.Unlock()
+		if restored != nil {
+			f.emit(connectionID, id, map[string]any{"codexUpdated": map[string]any{"codex": restored}}, nil)
+		}
 		prompt := requestPrompt(payload)
 		if id == "codex-created" {
 			f.mu.Lock()
@@ -357,6 +428,135 @@ func (f *fixture) handleRequest(connectionID int, p *peer, raw json.RawMessage) 
 		_ = p.send(response(requestID, operation, result))
 		f.emit(connectionID, text(payload["codexId"], "codex-beta"), map[string]any{"pendingRequestUpdated": map[string]any{"request": map[string]any{"userInput": input}}}, nil)
 		return
+	case "unmanageCodex":
+		id := text(payload["codexId"], "")
+		f.mu.Lock()
+		c := f.codexes[id]
+		busy := c != nil && (c["status"] == "CODEX_STATUS_RUNNING" || c["status"] == "CODEX_STATUS_WAITING_FOR_APPROVAL" || c["status"] == "CODEX_STATUS_WAITING_FOR_USER_INPUT")
+		if !busy && c != nil {
+			c["managementState"] = "MANAGEMENT_STATE_UNMANAGED"
+			c["managedUntilUnixMs"] = "0"
+		}
+		updated := cloneMap(c)
+		f.mu.Unlock()
+		if busy {
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_CODEX_BUSY", "message": "Codex has an active turn and cannot be unmanaged"}))
+			return
+		}
+		result = map[string]any{"codex": updated, "deduplicated": false}
+		f.emit(connectionID, id, map[string]any{"codexUpdated": map[string]any{"codex": updated}}, nil)
+	case "renameCodex":
+		id, title := text(payload["codexId"], ""), text(payload["title"], "")
+		f.mu.Lock()
+		codex := f.codexes[id]
+		if codex != nil {
+			codex["title"] = title
+		}
+		updated := cloneMap(codex)
+		f.mu.Unlock()
+		if updated == nil {
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_CODEX_NOT_FOUND", "message": "Codex not found"}))
+			return
+		}
+		result = map[string]any{"codex": updated, "deduplicated": false}
+		f.emit(connectionID, id, map[string]any{"codexUpdated": map[string]any{"codex": updated}}, nil)
+	case "forgetCodex":
+		id := text(payload["codexId"], "")
+		f.mu.Lock()
+		codex := f.codexes[id]
+		if codex == nil {
+			f.mu.Unlock()
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_CODEX_NOT_FOUND", "message": "Codex not found"}))
+			return
+		}
+		if codex["managementState"] != "MANAGEMENT_STATE_UNMANAGED" {
+			f.mu.Unlock()
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_CODEX_BUSY", "message": "Codex must be unmanaged before it can be forgotten"}))
+			return
+		}
+		delete(f.codexes, id)
+		delete(f.workspaces, id)
+		delete(f.materialized, id)
+		delete(f.firstPrompts, id)
+		delete(f.historyErrors, id)
+		delete(f.historyHandoff, id)
+		delete(f.terminalTurns, id)
+		f.mu.Unlock()
+		result = map[string]any{"codexId": id, "deduplicated": false}
+		_ = p.send(response(requestID, operation, result))
+		f.emitForgotten(connectionID, id)
+		return
+	case "getWorkspace":
+		id := text(payload["codexId"], "")
+		f.mu.Lock()
+		ws := f.workspaces[id]
+		access := workspaceAccess(ws)
+		f.mu.Unlock()
+		if ws == nil {
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_NOT_FOUND", "message": "workspace not found"}))
+			return
+		}
+		result = map[string]any{"codexId": id, "workspaceRoot": text(f.codexes[id]["cwd"], "/work/alpha"), "accessState": access}
+	case "listWorkspaceEntries":
+		id, dir := text(payload["codexId"], ""), text(payload["relativeDirectory"], "")
+		f.mu.Lock()
+		ws := f.workspaces[id]
+		entries := workspaceEntries(ws, dir)
+		f.mu.Unlock()
+		if ws == nil {
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_NOT_FOUND", "message": "workspace not found"}))
+			return
+		}
+		result = map[string]any{"codexId": id, "entries": entries, "page": map[string]any{}}
+		if dir != "" {
+			result["relativeDirectory"] = dir
+		}
+	case "readWorkspaceTextFile":
+		id, path := text(payload["codexId"], ""), text(payload["relativePath"], "")
+		f.mu.Lock()
+		ws := f.workspaces[id]
+		entry, body := workspaceText(ws, path)
+		f.mu.Unlock()
+		if entry == nil {
+			_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_NOT_FOUND", "message": "text file not found: " + path}))
+			return
+		}
+		result = map[string]any{"entry": entry, "utf8Text": body}
+	case "writeWorkspaceTextFile":
+		id, path := text(payload["codexId"], ""), text(payload["relativePath"], "")
+		f.mu.Lock()
+		ws := f.workspaces[id]
+		entry, code, message := mutateWorkspaceText(ws, path, text(payload["utf8Text"], ""), text(payload["expectedRevision"], ""), text(payload["expectedQuiescenceToken"], ""), text(payload["condition"], "WORKSPACE_WRITE_CONDITION_UPSERT"))
+		f.mu.Unlock()
+		if code != "" {
+			_ = p.send(response(requestID, "error", map[string]any{"code": code, "message": message}))
+			return
+		}
+		result = map[string]any{"entry": entry, "deduplicated": false}
+		f.emitWorkspaceState(connectionID, id)
+	case "uploadWorkspaceEntry":
+		id, path := text(payload["codexId"], ""), text(payload["destinationPath"], "")
+		f.mu.Lock()
+		ws := f.workspaces[id]
+		entry, code, message := mutateWorkspaceBytes(ws, path, payload)
+		f.mu.Unlock()
+		if code != "" {
+			_ = p.send(response(requestID, "error", map[string]any{"code": code, "message": message}))
+			return
+		}
+		result = map[string]any{"entry": entry, "deduplicated": false}
+		f.emitWorkspaceState(connectionID, id)
+	case "downloadWorkspaceEntry":
+		id, path := text(payload["codexId"], ""), text(payload["relativePath"], "")
+		f.mu.Lock()
+		ws := f.workspaces[id]
+		entry, kind, filename, body, code, message := downloadWorkspace(ws, path)
+		f.mu.Unlock()
+		if code != "" {
+			_ = p.send(response(requestID, "error", map[string]any{"code": code, "message": message}))
+			return
+		}
+		result = map[string]any{"entry": entry, "kind": kind, "filename": filename, "content": base64.StdEncoding.EncodeToString(body)}
 	default:
 		_ = p.send(response(requestID, "error", map[string]any{"code": "ERROR_CODE_CAPABILITY_NOT_SUPPORTED", "message": "fixture does not implement " + operation}))
 		return
@@ -421,8 +621,9 @@ func (f *fixture) eventsAfterLocked(id string, after uint64) []map[string]any {
 func (f *fixture) currentView(id string, head uint64) map[string]any {
 	f.mu.Lock()
 	c := cloneMap(f.codexes[id])
+	access := workspaceAccess(f.workspaces[id])
 	f.mu.Unlock()
-	view := map[string]any{"codex": c, "pendingRequests": []any{}, "headEventSeq": fmt.Sprint(head), "generatedAtUnixMs": ms(), "completeness": completeness(id == "codex-beta", "current view clipped by fixture")}
+	view := map[string]any{"codex": c, "pendingRequests": []any{}, "headEventSeq": fmt.Sprint(head), "generatedAtUnixMs": ms(), "completeness": completeness(id == "codex-beta", "current view clipped by fixture"), "workspaceAccessState": access}
 	if id == "codex-beta" {
 		view["activeTurn"] = map[string]any{"turnId": "turn-beta", "status": "TURN_STATUS_RUNNING", "startedAtUnixMs": ms(), "items": []any{}, "completeness": map[string]any{}, "provenance": "PROVENANCE_KIND_LIVE_WIRE"}
 		view["pendingRequests"] = []any{map[string]any{"approval": approvalState("APPROVAL_STATUS_PENDING")}, map[string]any{"userInput": userInputState(false)}}
@@ -517,6 +718,26 @@ func (f *fixture) emit(connectionID int, id string, body map[string]any, complet
 	_ = peer.send(map[string]any{"event": event})
 }
 
+// emitForgotten sends the terminal event once to the affected Watch, then
+// closes that fixture-side watch without disturbing other Codex streams on the
+// shared WebSocket.
+func (f *fixture) emitForgotten(connectionID int, id string) {
+	f.mu.Lock()
+	event := f.appendEventLocked(id, map[string]any{"codexForgotten": map[string]any{}}, nil)
+	peer := f.peers[connectionID]
+	watched := f.watches[connectionID][id]
+	f.watches[connectionID][id] = false
+	f.mu.Unlock()
+	if peer != nil && watched {
+		_ = peer.send(map[string]any{"event": event})
+	}
+	if watched {
+		f.mu.Lock()
+		f.forgottenWatches = append(f.forgottenWatches, map[string]any{"connectionId": connectionID, "codexId": id, "eventSeq": event["eventSeq"]})
+		f.mu.Unlock()
+	}
+}
+
 func (f *fixture) appendEventLocked(id string, body map[string]any, complete map[string]any) map[string]any {
 	f.heads[id]++
 	event := map[string]any{"codexId": id, "eventSeq": fmt.Sprint(f.heads[id]), "occurredAtUnixMs": ms()}
@@ -533,7 +754,7 @@ func (f *fixture) appendEventLocked(id string, body map[string]any, complete map
 func (f *fixture) adminState(w http.ResponseWriter, _ *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	writeJSON(w, map[string]any{"hostRunId": fmt.Sprintf("web-fake-run-%d", f.hostRun), "connectionsOpened": f.connection, "activeConnections": len(f.peers), "requests": f.requests, "watchLog": f.watchLog, "clientHello": f.clientHello, "pongs": f.pongs, "historyReplies": f.historyReplies})
+	writeJSON(w, map[string]any{"hostRunId": fmt.Sprintf("web-fake-run-%d", f.hostRun), "connectionsOpened": f.connection, "activeConnections": len(f.peers), "requests": f.requests, "watchLog": f.watchLog, "clientHello": f.clientHello, "pongs": f.pongs, "foregroundPongs": f.foregroundPongs, "forgottenWatches": f.forgottenWatches, "historyReplies": f.historyReplies, "codexes": f.codexes, "heads": f.heads, "workspace": workspaceStates(f.workspaces)})
 }
 
 func (f *fixture) adminDisconnect(w http.ResponseWriter, _ *http.Request) {
@@ -583,7 +804,12 @@ func (f *fixture) adminEmitOffline(w http.ResponseWriter, r *http.Request) {
 		message = "Event produced while the browser was disconnected"
 	}
 	f.mu.Lock()
-	event := f.appendEventLocked(id, map[string]any{"warningRaised": map[string]any{"warning": map[string]any{"code": "WARNING_CODE_RUNTIME_RESTARTED", "message": message, "metadata": map[string]any{"source": "offline-fixture"}}}}, nil)
+	warning := map[string]any{"code": "WARNING_CODE_RUNTIME_RESTARTED", "message": message, "metadata": map[string]any{"source": "offline-fixture"}}
+	if codex := f.codexes[id]; codex != nil {
+		warnings, _ := codex["warnings"].([]any)
+		codex["warnings"] = append(warnings, warning)
+	}
+	event := f.appendEventLocked(id, map[string]any{"warningRaised": map[string]any{"warning": warning}}, nil)
 	f.mu.Unlock()
 	writeJSON(w, event)
 }
@@ -636,6 +862,86 @@ func (f *fixture) adminEmitWarningNoise(w http.ResponseWriter, _ *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// adminManagement drives the three lease states in Chromium tests without
+// waiting for a real 90 minute clock. state is managed, expiring, or unmanaged.
+func (f *fixture) adminManagement(w http.ResponseWriter, r *http.Request) {
+	id, state := r.URL.Query().Get("codexId"), r.URL.Query().Get("state")
+	if id == "" {
+		id = "codex-alpha"
+	}
+	states := map[string]string{"managed": "MANAGEMENT_STATE_MANAGED", "expiring": "MANAGEMENT_STATE_EXPIRING_SOON", "unmanaged": "MANAGEMENT_STATE_UNMANAGED"}
+	management, ok := states[state]
+	if !ok {
+		http.Error(w, "unknown management state", http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	c := f.codexes[id]
+	if c != nil {
+		c["managementState"] = management
+		if management == "MANAGEMENT_STATE_UNMANAGED" {
+			c["managedUntilUnixMs"] = "0"
+		} else if management == "MANAGEMENT_STATE_EXPIRING_SOON" {
+			c["managedUntilUnixMs"] = msOffset(30 * 60 * 1000)
+		} else {
+			c["managedUntilUnixMs"] = msOffset(120 * 60 * 1000)
+		}
+	}
+	updated := cloneMap(c)
+	f.mu.Unlock()
+	if updated == nil {
+		http.Error(w, "unknown codex", http.StatusNotFound)
+		return
+	}
+	f.broadcast(id, map[string]any{"codexUpdated": map[string]any{"codex": updated}}, nil)
+	if management == "MANAGEMENT_STATE_EXPIRING_SOON" {
+		f.broadcast(id, map[string]any{"warningRaised": map[string]any{"warning": map[string]any{"code": "WARNING_CODE_MANAGEMENT_EXPIRING_SOON", "message": "Management lease expires soon", "managedUntilUnixMs": updated["managedUntilUnixMs"]}}}, nil)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (f *fixture) adminWorkspaceAccess(w http.ResponseWriter, r *http.Request) {
+	id, state := r.URL.Query().Get("codexId"), r.URL.Query().Get("state")
+	if id == "" {
+		id = "codex-alpha"
+	}
+	f.mu.Lock()
+	ws := f.workspaces[id]
+	if ws != nil {
+		ws.access["mutationStatus"] = "WORKSPACE_MUTATION_STATUS_" + strings.ToUpper(state)
+		if state == "busy" {
+			ws.access["activeAgentCount"] = 2
+			delete(ws.access, "quiescenceToken")
+		} else {
+			ws.access["activeAgentCount"] = 0
+			ws.access["quiescenceToken"] = fmt.Sprintf("q-%d", uint64Value(ws.access["generation"])+1)
+		}
+		ws.access["generation"] = fmt.Sprint(uint64Value(ws.access["generation"]) + 1)
+		ws.access["observedAtUnixMs"] = ms()
+	}
+	access := workspaceAccess(ws)
+	f.mu.Unlock()
+	if access == nil {
+		http.Error(w, "unknown codex", http.StatusNotFound)
+		return
+	}
+	f.broadcast(id, map[string]any{"workspaceAccessStateUpdated": map[string]any{"accessState": access}}, nil)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (f *fixture) adminPing(w http.ResponseWriter, _ *http.Request) {
+	f.mu.Lock()
+	peers := make([]*peer, 0, len(f.peers))
+	for _, p := range f.peers {
+		peers = append(peers, p)
+	}
+	f.mu.Unlock()
+	for _, p := range peers {
+		_ = p.send(map[string]any{"ping": map[string]any{"nonce": "42", "sentAtUnixMs": ms()}})
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (f *fixture) broadcast(id string, body map[string]any, complete map[string]any) {
 	f.mu.Lock()
 	event := f.appendEventLocked(id, body, complete)
@@ -666,7 +972,7 @@ func (f *fixture) closePeers(restart bool) {
 func historyTurn() map[string]any {
 	items := []any{
 		item("user-1", "turn-history", "ITEM_STATUS_COMPLETED", "userMessage", map[string]any{"input": []any{map[string]any{"text": map[string]any{"text": "Inspect the browser client"}}}}),
-		withCompleteness(item("agent-1", "turn-history", "ITEM_STATUS_COMPLETED", "agentMessage", map[string]any{"text": "The browser client is ready."}), map[string]any{"incomplete": true, "originalSizeBytes": "2048", "reason": "item history partial"}),
+		withCompleteness(item("agent-1", "turn-history", "ITEM_STATUS_COMPLETED", "agentMessage", map[string]any{"text": "The browser client is ready. [打开 README.md](http://fixture.test/work/alpha/README.md)"}), map[string]any{"incomplete": true, "originalSizeBytes": "2048", "reason": "item history partial"}),
 		item("reason-1", "turn-history", "ITEM_STATUS_COMPLETED", "reasoningSummary", map[string]any{"text": "Checked the protocol flow."}),
 		item("plan-1", "turn-history", "ITEM_STATUS_COMPLETED", "plan", map[string]any{"steps": []any{map[string]any{"text": "Connect to Host", "status": "completed"}, map[string]any{"text": "Render sessions", "status": "in_progress"}}}),
 		item("command-1", "turn-history", "ITEM_STATUS_COMPLETED", "command", map[string]any{"argv": []any{"go", "test", "./..."}, "cwd": "/work/alpha", "output": "ok all packages", "exitCode": 0, "hasExitCode": true}),
@@ -765,21 +1071,29 @@ func withCompleteness(value map[string]any, completeness map[string]any) map[str
 }
 
 func codex(id, title, cwd, status, activity string) map[string]any {
-	return map[string]any{"codexId": id, "threadId": "thread-" + id, "cwd": cwd, "title": title, "origin": "CODEX_ORIGIN_REMOTE_CREATED", "status": status, "createdAtUnixMs": activity, "lastActivityAtUnixMs": activity}
+	return managedCodex(id, title, cwd, status, "MANAGEMENT_STATE_MANAGED", activity)
+}
+
+func managedCodex(id, title, cwd, status, management, activity string) map[string]any {
+	deadline := msOffset(120 * 60 * 1000)
+	if management == "MANAGEMENT_STATE_UNMANAGED" {
+		deadline = "0"
+	}
+	return map[string]any{"codexId": id, "threadId": "thread-" + id, "cwd": cwd, "title": title, "origin": "CODEX_ORIGIN_REMOTE_CREATED", "status": status, "createdAtUnixMs": activity, "lastActivityAtUnixMs": activity, "managementState": management, "managedUntilUnixMs": deadline}
 }
 
 func serverHello(connection, run int) map[string]any {
-	return map[string]any{"serverHello": map[string]any{"connectionId": fmt.Sprintf("web-conn-%d", connection), "hostId": "web-fake-host", "hostRunId": fmt.Sprintf("web-fake-run-%d", run), "protocolVersion": map[string]any{"major": 1, "minor": 0}, "hostVersion": "fixture-1", "hostStatus": "HOST_STATUS_READY", "runtime": runtimeInfo(), "capabilities": capabilities(), "heartbeatIntervalMs": "1000", "connectionTimeoutMs": "5000", "maxFrameBytes": "1048576"}}
+	return map[string]any{"serverHello": map[string]any{"connectionId": fmt.Sprintf("web-conn-%d", connection), "hostId": "web-fake-host", "hostRunId": fmt.Sprintf("web-fake-run-%d", run), "protocolVersion": map[string]any{"major": 1, "minor": 1, "patch": 2}, "hostVersion": "fixture-1.1.2", "hostStatus": "HOST_STATUS_READY", "runtime": runtimeInfo(), "capabilities": capabilities(), "heartbeatIntervalMs": "1000", "connectionTimeoutMs": "5000", "maxFrameBytes": "1048576"}}
 }
 
 func hostInfo() map[string]any {
-	return map[string]any{"hostId": "web-fake-host", "name": "Browser Fake Host", "status": "HOST_STATUS_READY", "hostVersion": "fixture-1", "runtime": runtimeInfo(), "startedAtUnixMs": msOffset(-10000)}
+	return map[string]any{"hostId": "web-fake-host", "name": "Browser Fake Host", "status": "HOST_STATUS_READY", "hostVersion": "fixture-1.1.2", "runtime": runtimeInfo(), "startedAtUnixMs": msOffset(-10000)}
 }
 func runtimeInfo() map[string]any {
 	return map[string]any{"status": "RUNTIME_STATUS_READY", "codexVersion": "fixture-codex", "appServerVersion": "fixture-app-server", "startedAtUnixMs": msOffset(-9000), "restartCount": "0"}
 }
 func capabilities() map[string]any {
-	return map[string]any{"featureIds": []any{"watch", "approval", "user-input"}, "models": []any{"fixture-model"}, "modes": []any{"default"}, "approvalPolicies": []any{"on-request"}, "sessionSourceKinds": []any{"rollout"}, "maxWatchesPerConnection": 16, "maxPageSize": 100}
+	return map[string]any{"featureIds": []any{"watch", "approval", "user-input", "management-lease", "workspace"}, "models": []any{"fixture-model"}, "modes": []any{"default"}, "approvalPolicies": []any{"on-request"}, "sessionSourceKinds": []any{"rollout"}, "maxWatchesPerConnection": 16, "maxPageSize": 100, "workspace": map[string]any{"maxTextFileBytes": "65536", "maxInlineUploadBytes": "32768", "maxInlineDownloadBytes": "32768", "maxArchiveExpandedBytes": "131072", "maxArchiveEntryCount": 20}}
 }
 func completeness(incomplete bool, reason string) map[string]any {
 	if !incomplete {
@@ -799,6 +1113,378 @@ func text(value any, fallback string) string {
 	return fallback
 }
 func uint64Value(value any) uint64 { var n uint64; fmt.Sscan(fmt.Sprint(value), &n); return n }
+
+func mapValue(value map[string]any, outer, inner string) any {
+	nested, _ := value[outer].(map[string]any)
+	return nested[inner]
+}
+
+func sliceValue(value any) []any {
+	items, _ := value.([]any)
+	return items
+}
+
+func newWorkspaceFixture(status string, generation uint64) *workspaceFixture {
+	access := map[string]any{"mutationStatus": "WORKSPACE_MUTATION_STATUS_" + status, "activeAgentCount": 0, "quiescenceToken": fmt.Sprintf("q-%d", generation), "observedAtUnixMs": ms(), "generation": fmt.Sprint(generation)}
+	if status == "BUSY" {
+		access["activeAgentCount"] = 2
+		delete(access, "quiescenceToken")
+	}
+	entries := map[string]map[string]any{
+		"README.md":  workspaceEntry("README.md", "README.md", "WORKSPACE_ENTRY_KIND_REGULAR_FILE", 28, "rev-readme-1", true, true),
+		"src":        workspaceEntry("src", "src", "WORKSPACE_ENTRY_KIND_DIRECTORY", 0, "rev-src-1", false, false),
+		"src/app.js": workspaceEntry("src/app.js", "app.js", "WORKSPACE_ENTRY_KIND_REGULAR_FILE", 21, "rev-app-1", true, true),
+	}
+	contents := map[string]string{"README.md": "# Alpha workspace\n\nfixture\n", "src/app.js": "export const app = 1;\n"}
+	stored := map[string][]byte{}
+	for path, body := range contents {
+		stored[path] = []byte(body)
+	}
+	return &workspaceFixture{access: access, entries: entries, text: contents, bytes: stored}
+}
+
+func workspaceEntry(path, name, kind string, size uint64, revision string, viewable, editable bool) map[string]any {
+	return map[string]any{"relativePath": path, "name": name, "kind": kind, "sizeBytes": fmt.Sprint(size), "modifiedAtUnixMs": ms(), "revision": revision, "textViewable": viewable, "textEditable": editable}
+}
+
+func workspaceAccess(ws *workspaceFixture) map[string]any {
+	if ws == nil {
+		return nil
+	}
+	return cloneMap(ws.access)
+}
+
+func workspaceStates(all map[string]*workspaceFixture) map[string]any {
+	result := map[string]any{}
+	for id, ws := range all {
+		result[id] = workspaceAccess(ws)
+	}
+	return result
+}
+
+func workspaceEntries(ws *workspaceFixture, dir string) []any {
+	if ws == nil {
+		return nil
+	}
+	prefix := ""
+	if dir != "" {
+		prefix = strings.TrimSuffix(dir, "/") + "/"
+	}
+	result := []any{}
+	for path, entry := range ws.entries {
+		if prefix != "" && strings.TrimPrefix(path, prefix) == path {
+			continue
+		}
+		if strings.Contains(strings.TrimPrefix(path, prefix), "/") {
+			continue
+		}
+		result = append(result, cloneMap(entry))
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return text(result[i].(map[string]any)["relativePath"], "") < text(result[j].(map[string]any)["relativePath"], "")
+	})
+	return result
+}
+
+func workspaceText(ws *workspaceFixture, path string) (map[string]any, string) {
+	if ws == nil {
+		return nil, ""
+	}
+	entry := ws.entries[path]
+	if entry == nil || !entry["textViewable"].(bool) {
+		return nil, ""
+	}
+	return cloneMap(entry), ws.text[path]
+}
+
+func mutateWorkspaceText(ws *workspaceFixture, path, body, expectedRevision, token, condition string) (map[string]any, string, string) {
+	if code, message := checkWorkspaceMutation(ws, path, expectedRevision, token, condition, "WORKSPACE_ENTRY_KIND_REGULAR_FILE"); code != "" {
+		return nil, code, message
+	}
+	revision := fmt.Sprintf("rev-%s-%d", strings.ReplaceAll(path, "/", "-"), uint64Value(ws.access["generation"])+1)
+	entry := workspaceEntry(path, filepath.Base(path), "WORKSPACE_ENTRY_KIND_REGULAR_FILE", uint64(len(body)), revision, true, true)
+	ws.entries[path], ws.text[path] = entry, body
+	ws.bytes[path] = []byte(body)
+	advanceWorkspace(ws)
+	return cloneMap(entry), "", ""
+}
+
+func mutateWorkspaceBytes(ws *workspaceFixture, path string, payload map[string]any) (map[string]any, string, string) {
+	if ws == nil {
+		return nil, "ERROR_CODE_CODEX_NOT_FOUND", "workspace not found"
+	}
+	content, err := base64.StdEncoding.DecodeString(text(payload["content"], ""))
+	if err != nil {
+		return nil, "ERROR_CODE_INVALID_REQUEST", "workspace upload content must be ProtoJSON base64"
+	}
+	if uint64(len(content)) > 32768 {
+		return nil, "ERROR_CODE_WORKSPACE_UPLOAD_TOO_LARGE", "inline upload exceeds fixture limit"
+	}
+	if _, ok := payload["condition"]; ok {
+		return nil, "ERROR_CODE_INVALID_REQUEST", "upload condition is reserved in protocol v1.1.2"
+	}
+	if _, ok := payload["expectedRevision"]; ok {
+		return nil, "ERROR_CODE_INVALID_REQUEST", "upload expectedRevision is reserved in protocol v1.1.2"
+	}
+	token := text(payload["expectedQuiescenceToken"], "")
+	if text(payload["kind"], "") == "WORKSPACE_UPLOAD_KIND_ZIP_DIRECTORY" {
+		return mutateWorkspaceZip(ws, path, content, token)
+	}
+	if code, message := checkWorkspaceUploadTarget(ws, path, token, "WORKSPACE_ENTRY_KIND_REGULAR_FILE"); code != "" {
+		return nil, code, message
+	}
+	entry := workspaceEntry(path, filepath.Base(path), "WORKSPACE_ENTRY_KIND_REGULAR_FILE", uint64(len(content)), fmt.Sprintf("rev-upload-%d", uint64Value(ws.access["generation"])+1), utf8.Valid(content), utf8.Valid(content))
+	ws.entries[path], ws.bytes[path] = entry, append([]byte(nil), content...)
+	if utf8.Valid(content) {
+		ws.text[path] = string(content)
+	} else {
+		delete(ws.text, path)
+	}
+	advanceWorkspace(ws)
+	return cloneMap(entry), "", ""
+}
+
+func mutateWorkspaceZip(ws *workspaceFixture, destination string, content []byte, token string) (map[string]any, string, string) {
+	if code, message := checkWorkspaceUploadTarget(ws, destination, token, "WORKSPACE_ENTRY_KIND_DIRECTORY"); code != "" {
+		return nil, code, message
+	}
+	reader, err := zip.NewReader(bytes.NewReader(content), int64(len(content)))
+	if err != nil {
+		return nil, "ERROR_CODE_WORKSPACE_ARCHIVE_INVALID", "invalid ZIP directory upload"
+	}
+	if len(reader.File) > 20 {
+		return nil, "ERROR_CODE_WORKSPACE_ARCHIVE_TOO_MANY_ENTRIES", "ZIP has too many entries"
+	}
+	// Stage every entry first. Any bad trailing entry must leave the live tree
+	// byte-for-byte untouched, just as the Host's atomic archive operation does.
+	stagedEntries, stagedText, stagedBytes := cloneEntries(ws.entries), cloneText(ws.text), cloneBytes(ws.bytes)
+	staged := &workspaceFixture{entries: stagedEntries, text: stagedText, bytes: stagedBytes, access: ws.access}
+	removeWorkspaceSubtree(staged, destination)
+	var expanded uint64
+	for _, file := range reader.File {
+		name := strings.TrimSuffix(file.Name, "/")
+		if name == "" {
+			continue
+		}
+		if strings.HasPrefix(name, "/") || strings.Contains(name, "..") {
+			return nil, "ERROR_CODE_WORKSPACE_ARCHIVE_INVALID", "ZIP entry path is invalid"
+		}
+		data, err := readZipFile(file)
+		if err != nil {
+			return nil, "ERROR_CODE_WORKSPACE_ARCHIVE_INVALID", err.Error()
+		}
+		expanded += uint64(len(data))
+		if expanded > 131072 {
+			return nil, "ERROR_CODE_WORKSPACE_ARCHIVE_EXPANDED_TOO_LARGE", "ZIP expands beyond fixture limit"
+		}
+		full := strings.TrimSuffix(destination, "/") + "/" + name
+		ensureWorkspaceDirectories(staged, full)
+		staged.entries[full] = workspaceEntry(full, filepath.Base(full), "WORKSPACE_ENTRY_KIND_REGULAR_FILE", uint64(len(data)), fmt.Sprintf("rev-zip-%d", uint64Value(ws.access["generation"])+1), utf8.Valid(data), utf8.Valid(data))
+		staged.bytes[full] = append([]byte(nil), data...)
+		if utf8.Valid(data) {
+			staged.text[full] = string(data)
+		} else {
+			delete(staged.text, full)
+		}
+	}
+	ensureWorkspaceDirectories(staged, destination+"/placeholder")
+	entry := staged.entries[strings.TrimSuffix(destination, "/")]
+	ws.entries, ws.text, ws.bytes = staged.entries, staged.text, staged.bytes
+	advanceWorkspace(ws)
+	return cloneMap(entry), "", ""
+}
+
+// Uploads have intentionally different semantics from text writes in v1.1.2:
+// they are create-or-complete-replace under a quiescence token, with no CAS
+// condition or revision fields accepted on the wire.
+func checkWorkspaceUploadTarget(ws *workspaceFixture, path, token, expectedKind string) (string, string) {
+	if ws == nil {
+		return "ERROR_CODE_CODEX_NOT_FOUND", "workspace not found"
+	}
+	if ws.access["mutationStatus"] != "WORKSPACE_MUTATION_STATUS_ALLOWED" {
+		return "ERROR_CODE_WORKSPACE_BUSY", "workspace mutation is busy"
+	}
+	if token == "" || token != ws.access["quiescenceToken"] {
+		return "ERROR_CODE_WORKSPACE_BUSY", "stale workspace quiescence token"
+	}
+	if strings.Contains(path, "..") || strings.HasPrefix(path, "/") || path == "" {
+		return "ERROR_CODE_WORKSPACE_PATH_INVALID", "path must be workspace-relative"
+	}
+	parent := filepath.ToSlash(filepath.Dir(path))
+	if parent != "." {
+		entry := ws.entries[parent]
+		if entry == nil {
+			return "ERROR_CODE_WORKSPACE_ENTRY_NOT_FOUND", "workspace parent directory does not exist"
+		}
+		if entry["kind"] != "WORKSPACE_ENTRY_KIND_DIRECTORY" {
+			return "ERROR_CODE_WORKSPACE_ENTRY_TYPE_UNSUPPORTED", "workspace parent is not a directory"
+		}
+	}
+	if entry := ws.entries[path]; entry != nil && entry["kind"] != expectedKind {
+		if entry["kind"] == "WORKSPACE_ENTRY_KIND_SYMBOLIC_LINK" || entry["kind"] == "WORKSPACE_ENTRY_KIND_OTHER" {
+			return "ERROR_CODE_WORKSPACE_ENTRY_TYPE_UNSUPPORTED", "workspace target type is unsupported"
+		}
+		return "ERROR_CODE_CONFLICT", "workspace target kind does not match upload kind"
+	}
+	return "", ""
+}
+
+func checkWorkspaceMutation(ws *workspaceFixture, path, revision, token, condition, expectedKind string) (string, string) {
+	if ws == nil {
+		return "ERROR_CODE_CODEX_NOT_FOUND", "workspace not found"
+	}
+	if ws.access["mutationStatus"] != "WORKSPACE_MUTATION_STATUS_ALLOWED" {
+		return "ERROR_CODE_WORKSPACE_BUSY", "workspace mutation is busy"
+	}
+	if token == "" || token != ws.access["quiescenceToken"] {
+		return "ERROR_CODE_WORKSPACE_BUSY", "stale workspace quiescence token"
+	}
+	if strings.Contains(path, "..") || strings.HasPrefix(path, "/") {
+		return "ERROR_CODE_WORKSPACE_PATH_INVALID", "path must be workspace-relative"
+	}
+	parent := filepath.ToSlash(filepath.Dir(path))
+	if parent != "." {
+		if entry := ws.entries[parent]; entry == nil || entry["kind"] != "WORKSPACE_ENTRY_KIND_DIRECTORY" {
+			return "ERROR_CODE_WORKSPACE_ENTRY_NOT_FOUND", "workspace parent directory does not exist"
+		}
+	}
+	existing := ws.entries[path]
+	if existing != nil && existing["kind"] != expectedKind {
+		return "ERROR_CODE_CONFLICT", "workspace target kind does not match upload kind"
+	}
+	switch condition {
+	case "WORKSPACE_WRITE_CONDITION_CREATE_ONLY":
+		if revision != "" {
+			return "ERROR_CODE_WORKSPACE_REVISION_CONFLICT", "create-only requires an empty revision"
+		}
+		if existing != nil {
+			return "ERROR_CODE_WORKSPACE_REVISION_CONFLICT", "create target already exists"
+		}
+	case "WORKSPACE_WRITE_CONDITION_REPLACE_ONLY":
+		if existing == nil {
+			return "ERROR_CODE_WORKSPACE_ENTRY_NOT_FOUND", "replace target does not exist"
+		}
+		if revision == "" || revision != text(existing["revision"], "") {
+			return "ERROR_CODE_WORKSPACE_REVISION_CONFLICT", "stale workspace revision"
+		}
+	case "WORKSPACE_WRITE_CONDITION_UPSERT":
+		if existing == nil {
+			if revision != "" {
+				return "ERROR_CODE_WORKSPACE_REVISION_CONFLICT", "target is absent"
+			}
+		} else if revision == "" || revision != text(existing["revision"], "") {
+			return "ERROR_CODE_WORKSPACE_REVISION_CONFLICT", "stale workspace revision"
+		}
+	default:
+		return "ERROR_CODE_INVALID_REQUEST", "unknown workspace write condition"
+	}
+	return "", ""
+}
+
+func removeWorkspaceSubtree(ws *workspaceFixture, root string) {
+	prefix := strings.TrimSuffix(root, "/") + "/"
+	for path := range ws.entries {
+		if path == root || strings.HasPrefix(path, prefix) {
+			delete(ws.entries, path)
+			delete(ws.text, path)
+			delete(ws.bytes, path)
+		}
+	}
+}
+
+func cloneEntries(source map[string]map[string]any) map[string]map[string]any {
+	out := map[string]map[string]any{}
+	for path, entry := range source {
+		out[path] = cloneMap(entry)
+	}
+	return out
+}
+func cloneText(source map[string]string) map[string]string {
+	out := map[string]string{}
+	for path, body := range source {
+		out[path] = body
+	}
+	return out
+}
+func cloneBytes(source map[string][]byte) map[string][]byte {
+	out := map[string][]byte{}
+	for path, body := range source {
+		out[path] = append([]byte(nil), body...)
+	}
+	return out
+}
+
+func readZipFile(file *zip.File) ([]byte, error) {
+	r, err := file.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	var buffer bytes.Buffer
+	if _, err := buffer.ReadFrom(r); err != nil {
+		return nil, err
+	}
+	return buffer.Bytes(), nil
+}
+
+func ensureWorkspaceDirectories(ws *workspaceFixture, path string) {
+	parts := strings.Split(filepath.ToSlash(path), "/")
+	for index := 1; index < len(parts); index++ {
+		dir := strings.Join(parts[:index], "/")
+		if _, ok := ws.entries[dir]; !ok {
+			ws.entries[dir] = workspaceEntry(dir, filepath.Base(dir), "WORKSPACE_ENTRY_KIND_DIRECTORY", 0, fmt.Sprintf("rev-dir-%d", uint64Value(ws.access["generation"])+1), false, false)
+		}
+	}
+}
+
+func downloadWorkspace(ws *workspaceFixture, path string) (map[string]any, string, string, []byte, string, string) {
+	if ws == nil {
+		return nil, "", "", nil, "ERROR_CODE_CODEX_NOT_FOUND", "workspace not found"
+	}
+	entry := ws.entries[path]
+	if entry == nil {
+		return nil, "", "", nil, "ERROR_CODE_WORKSPACE_ENTRY_NOT_FOUND", "workspace entry not found: " + path
+	}
+	if entry["kind"] != "WORKSPACE_ENTRY_KIND_DIRECTORY" {
+		return cloneMap(entry), "WORKSPACE_DOWNLOAD_KIND_REGULAR_FILE", filepath.Base(path), append([]byte(nil), ws.bytes[path]...), "", ""
+	}
+	var buffer bytes.Buffer
+	writer := zip.NewWriter(&buffer)
+	prefix := strings.TrimSuffix(path, "/") + "/"
+	for candidate, content := range ws.bytes {
+		if strings.HasPrefix(candidate, prefix) {
+			header, err := writer.Create(strings.TrimPrefix(candidate, prefix))
+			if err != nil {
+				return nil, "", "", nil, "ERROR_CODE_INTERNAL_ERROR", err.Error()
+			}
+			if _, err := header.Write(content); err != nil {
+				return nil, "", "", nil, "ERROR_CODE_INTERNAL_ERROR", err.Error()
+			}
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, "", "", nil, "ERROR_CODE_INTERNAL_ERROR", err.Error()
+	}
+	if buffer.Len() > 32768 {
+		return nil, "", "", nil, "ERROR_CODE_WORKSPACE_DOWNLOAD_TOO_LARGE", "directory ZIP exceeds fixture limit"
+	}
+	return cloneMap(entry), "WORKSPACE_DOWNLOAD_KIND_ZIP_DIRECTORY", filepath.Base(path) + ".zip", buffer.Bytes(), "", ""
+}
+
+func advanceWorkspace(ws *workspaceFixture) {
+	ws.access["generation"] = fmt.Sprint(uint64Value(ws.access["generation"]) + 1)
+	ws.access["quiescenceToken"] = fmt.Sprintf("q-%d", uint64Value(ws.access["generation"]))
+	ws.access["observedAtUnixMs"] = ms()
+}
+
+func (f *fixture) emitWorkspaceState(connectionID int, id string) {
+	f.mu.Lock()
+	access := workspaceAccess(f.workspaces[id])
+	f.mu.Unlock()
+	if access != nil {
+		f.emit(connectionID, id, map[string]any{"workspaceAccessStateUpdated": map[string]any{"accessState": access}}, nil)
+	}
+}
 
 func requestPrompt(payload map[string]any) string {
 	inputs, _ := payload["input"].([]any)
@@ -828,7 +1514,7 @@ func containsToken(values []string, want string) bool {
 }
 
 func requestType(req map[string]json.RawMessage) string {
-	known := []string{"getHost", "listDirectories", "listSessionCandidates", "listCodexes", "createCodex", "importSession", "watchCodex", "unwatchCodex", "listHistory", "startTurn", "interruptTurn", "respondApproval", "respondUserInput"}
+	known := []string{"getHost", "listDirectories", "listSessionCandidates", "listCodexes", "createCodex", "importSession", "watchCodex", "unwatchCodex", "listHistory", "startTurn", "interruptTurn", "respondApproval", "respondUserInput", "unmanageCodex", "renameCodex", "forgetCodex", "getWorkspace", "listWorkspaceEntries", "readWorkspaceTextFile", "writeWorkspaceTextFile", "uploadWorkspaceEntry", "downloadWorkspaceEntry"}
 	for _, key := range known {
 		if req[key] != nil {
 			return key

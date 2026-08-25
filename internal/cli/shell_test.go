@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,7 @@ type fakeClient struct {
 	done       chan struct{}
 	views      map[string]*remotev1.CurrentView
 	reconnects int
+	foreground [][]string
 	doErr      error
 	block      bool
 }
@@ -73,6 +76,10 @@ func (f *fakeClient) Do(ctx context.Context, req *remotev1.Request) (*remotev1.R
 		response.Result = &remotev1.Response_GetHost{GetHost: &remotev1.GetHostResponse{Host: &remotev1.HostInfo{Name: "host", HostId: "h"}}}
 	case *remotev1.Request_RespondUserInput:
 		response.Result = &remotev1.Response_RespondUserInput{RespondUserInput: &remotev1.RespondUserInputResponse{Request: &remotev1.UserInputRequestState{UserInputRequestId: body.RespondUserInput.GetUserInputRequestId(), Resolved: true}}}
+	case *remotev1.Request_UnmanageCodex:
+		response.Result = &remotev1.Response_UnmanageCodex{UnmanageCodex: &remotev1.UnmanageCodexResponse{Codex: &remotev1.Codex{CodexId: body.UnmanageCodex.GetCodexId()}}}
+	case *remotev1.Request_DownloadWorkspaceEntry:
+		response.Result = &remotev1.Response_DownloadWorkspaceEntry{DownloadWorkspaceEntry: &remotev1.DownloadWorkspaceEntryResponse{Entry: &remotev1.WorkspaceEntry{RelativePath: body.DownloadWorkspaceEntry.GetRelativePath()}, Filename: "download.bin", Content: []byte("download bytes")}}
 	default:
 		response.Result = &remotev1.Response_GetHost{GetHost: &remotev1.GetHostResponse{Host: &remotev1.HostInfo{}}}
 	}
@@ -179,6 +186,11 @@ func (f *fakeClient) Reconnect(context.Context) error {
 func (f *fakeClient) ServerHello() *remotev1.ServerHello {
 	return &remotev1.ServerHello{HostId: "h", HostRunId: "run"}
 }
+func (f *fakeClient) SetForegroundCodexIDs(ids []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.foreground = append(f.foreground, append([]string(nil), ids...))
+}
 func (f *fakeClient) Close() error { return nil }
 
 func TestHumanShellUseAndAskAutomaticallyWatchOnce(t *testing.T) {
@@ -196,6 +208,82 @@ func TestHumanShellUseAndAskAutomaticallyWatchOnce(t *testing.T) {
 	if fake.requests[0].GetWatchCodex() == nil || fake.requests[1].GetStartTurn() == nil {
 		t.Fatalf("unexpected requests: %T %T", fake.requests[0].Request, fake.requests[1].Request)
 	}
+	if got := fake.foreground; len(got) < 3 || !equalStrings(got[1], []string{"c1"}) || len(got[len(got)-1]) != 0 {
+		t.Fatalf("foreground transitions=%v", got)
+	}
+}
+
+func TestHumanShellSwitchAndUnmanageClearForeground(t *testing.T) {
+	fake := newFakeClient()
+	var stdout, stderr bytes.Buffer
+	r := &Runner{Client: fake, Deadline: time.Second, Stdout: &stdout, Stderr: &stderr}
+	if err := r.Shell(context.Background(), bytes.NewBufferString("use c1\nuse c2\nunmanage\nquit\n"), false); err != nil {
+		t.Fatal(err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.foreground) < 5 || !equalStrings(fake.foreground[1], []string{"c1"}) || !equalStrings(fake.foreground[2], []string{"c2"}) || len(fake.foreground[len(fake.foreground)-1]) != 0 {
+		t.Fatalf("foreground transitions=%v", fake.foreground)
+	}
+}
+
+func TestRequestFromShellSupportsV112ManagementAndWorkspaceRPCs(t *testing.T) {
+	tests := []struct{ typ, payload string }{
+		{"unmanageCodex", `{"codexId":"c"}`},
+		{"renameCodex", `{"codexId":"c","title":"renamed"}`},
+		{"forgetCodex", `{"codexId":"c"}`},
+		{"getWorkspace", `{"codexId":"c"}`},
+		{"listWorkspaceEntries", `{"codexId":"c","relativeDirectory":"src"}`},
+		{"readWorkspaceTextFile", `{"codexId":"c","relativePath":"a.txt"}`},
+		{"writeWorkspaceTextFile", `{"codexId":"c","relativePath":"a.txt","utf8Text":"hello","expectedQuiescenceToken":"q","condition":"WORKSPACE_WRITE_CONDITION_UPSERT"}`},
+		{"uploadWorkspaceEntry", `{"codexId":"c","destinationPath":"a.bin","kind":"WORKSPACE_UPLOAD_KIND_REGULAR_FILE","content":"YWJj","expectedQuiescenceToken":"q"}`},
+		{"downloadWorkspaceEntry", `{"codexId":"c","relativePath":"a.bin"}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.typ, func(t *testing.T) {
+			request, err := requestFromShell(shellInput{RequestID: "r", Type: tc.typ, Payload: []byte(tc.payload)})
+			if err != nil || request.GetRequest() == nil {
+				t.Fatalf("request=%+v err=%v", request, err)
+			}
+		})
+	}
+}
+
+func TestExecutePreparedDownloadWritesOnceAndClearsForeground(t *testing.T) {
+	fake := newFakeClient()
+	output := filepath.Join(t.TempDir(), "download.bin")
+	var stdout, stderr bytes.Buffer
+	r := &Runner{Client: fake, Deadline: time.Second, Stdout: &stdout, Stderr: &stderr}
+	request := &remotev1.Request{Request: &remotev1.Request_DownloadWorkspaceEntry{DownloadWorkspaceEntry: &remotev1.DownloadWorkspaceEntryRequest{CodexId: "c", RelativePath: "remote.bin"}}}
+	if err := r.ExecutePrepared(context.Background(), request, output); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(output); err != nil || string(data) != "download bytes" {
+		t.Fatalf("output=%q err=%v", data, err)
+	}
+	if info, err := os.Stat(output); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode=%v err=%v", info.Mode(), err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.requests) != 1 || fake.requests[0].GetDownloadWorkspaceEntry() == nil {
+		t.Fatalf("requests=%+v", fake.requests)
+	}
+	if len(fake.foreground) != 2 || !equalStrings(fake.foreground[0], []string{"c"}) || len(fake.foreground[1]) != 0 {
+		t.Fatalf("foreground=%v", fake.foreground)
+	}
+}
+
+func equalStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func TestHumanAnswerValidatesOptionsAndMultiple(t *testing.T) {

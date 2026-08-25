@@ -8,7 +8,7 @@ import { acceptWatch, applyEvent, handoffRetainedTurn, mergeHistorySnapshots, me
 const hello = {
   serverHello: {
     connectionId: "connection", hostId: "host", hostRunId: "run",
-    protocolVersion: { major: 1, minor: 0 }, hostVersion: "demo",
+    protocolVersion: { major: 1, minor: 1, patch: 2 }, hostVersion: "demo",
     hostStatus: "HOST_STATUS_READY", runtime: { status: "RUNTIME_STATUS_READY" },
     capabilities: { maxWatchesPerConnection: 10 }, heartbeatIntervalMs: "1000",
     connectionTimeoutMs: "3000", maxFrameBytes: "100000",

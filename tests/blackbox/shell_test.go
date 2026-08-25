@@ -149,6 +149,38 @@ func TestShellRequestIDReuse(t *testing.T) {
 	}
 }
 
+func TestShellRenameAndForgetResponsesAreCorrelatedAndDeduplicated(t *testing.T) {
+	resetFixture(t)
+	p := startJSONShell(t)
+	rename := map[string]any{"op": "rpc", "requestId": "rename-codex", "type": "renameCodex", "payload": map[string]any{"codexId": "codex-1", "title": "Renamed through NDJSON"}}
+	forget := map[string]any{"op": "rpc", "requestId": "forget-codex", "type": "forgetCodex", "payload": map[string]any{"codexId": "codex-1"}}
+	p.send(rename)
+	p.send(forget)
+	var renamed, forgotten map[string]any
+	for range 2 {
+		line := p.next(t, func(line map[string]any) bool { return line["kind"] == "response" })
+		switch line["requestId"] {
+		case "rename-codex":
+			renamed = line
+		case "forget-codex":
+			forgotten = line
+		default:
+			t.Fatalf("unexpected NDJSON response association: %#v", line)
+		}
+	}
+	if nested(renamed, "response", "renameCodex", "codex", "codexId") != "codex-1" || nested(renamed, "response", "renameCodex", "codex", "title") != "Renamed through NDJSON" {
+		t.Fatalf("rename response did not preserve request association: %#v", renamed)
+	}
+	if nested(forgotten, "response", "forgetCodex", "codexId") != "codex-1" {
+		t.Fatalf("forget response did not preserve request association: %#v", forgotten)
+	}
+	p.send(rename)
+	replay := p.next(t, responseFor("rename-codex"))
+	if !containsJSONBool(replay, "deduplicated", true) {
+		t.Fatalf("identical rename replay was not deduplicated: %#v", replay)
+	}
+}
+
 func TestShellReconnectAndWatchResume(t *testing.T) {
 	resetFixture(t)
 	p := startJSONShell(t)

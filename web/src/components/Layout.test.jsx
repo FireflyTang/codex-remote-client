@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import App, { Composer, projectDialogReturnTarget, readLayoutPreference, toggleMobilePanel } from "../App.jsx";
+import App, { Composer, projectDialogReturnTarget, readLayoutPreference, renewForegroundLease, toggleMobilePanel } from "../App.jsx";
 import { OpenProjectDialog } from "./Dialogs.jsx";
 
 function controllerFor(state) {
@@ -48,6 +48,14 @@ describe("responsive workspace layout", () => {
     expect(toggleMobilePanel("", "sessions")).toBe("sessions");
     expect(toggleMobilePanel("sessions", "context")).toBe("context");
     expect(toggleMobilePanel("context", "context")).toBe("");
+  });
+
+  it("renews foreground leases without assuming a controller promise", async () => {
+    const sync = { setForegroundCodexIds: vi.fn() };
+    await expect(renewForegroundLease(sync, ["codex-1"])).resolves.toBeUndefined();
+    expect(sync.setForegroundCodexIds).toHaveBeenCalledWith(["codex-1"]);
+    await expect(renewForegroundLease({ setForegroundCodexIds: () => Promise.reject(new Error("offline")) }, [])).resolves.toBeUndefined();
+    await expect(renewForegroundLease({ setForegroundCodexIds: () => { throw new Error("offline"); } }, [])).resolves.toBeUndefined();
   });
 
   it("removes closed mobile drawers from the accessibility tree", () => {

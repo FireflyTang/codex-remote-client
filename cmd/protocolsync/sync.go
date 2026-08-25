@@ -228,6 +228,9 @@ func verifyProvenance(repo string, lock protocolLock) (schemaMetadata, error) {
 	if manifest.Version != lock.ReleaseVersion || manifest.SourceRef != lock.ReleaseVersion {
 		return schemaMetadata{}, fmt.Errorf("release manifest version/sourceRef %q/%q do not match lock release %q", manifest.Version, manifest.SourceRef, lock.ReleaseVersion)
 	}
+	if lock.WireVersion != strings.TrimPrefix(lock.ReleaseVersion, "v") {
+		return schemaMetadata{}, fmt.Errorf("lock wire version %q does not match exact release protocol version %q", lock.WireVersion, lock.ReleaseVersion)
+	}
 	if manifest.Schema.DescriptorSHA256 != lock.DescriptorSHA256 {
 		return schemaMetadata{}, fmt.Errorf("release manifest descriptor SHA-256 %q does not match lock %q", manifest.Schema.DescriptorSHA256, lock.DescriptorSHA256)
 	}

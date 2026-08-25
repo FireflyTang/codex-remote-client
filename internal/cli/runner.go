@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"strings"
 	"time"
 
 	clientpkg "github.com/FireflyTang/codex-remote-client/internal/client"
@@ -64,15 +66,86 @@ func (r *Runner) Call(ctx context.Context, request *remotev1.Request) (*remotev1
 }
 
 func (r *Runner) ExecuteRequest(ctx context.Context, request *remotev1.Request) error {
+	return r.ExecutePrepared(ctx, request, "")
+}
+
+// ExecutePrepared executes a request built during local preflight. outputFile
+// is a prepared download destination, never a value parsed after connecting.
+func (r *Runner) ExecutePrepared(ctx context.Context, request *remotev1.Request, outputFile string) error {
+	clearForeground := r.setRequestForeground(request)
+	defer clearForeground()
 	response, err := r.Call(ctx, request)
 	if err != nil {
 		return err
+	}
+	if outputFile != "" {
+		download := response.GetDownloadWorkspaceEntry()
+		if download == nil {
+			return fmt.Errorf("%w: download output requested for a non-download response", clientpkg.ErrProtocol)
+		}
+		if err := writeDownloadedFile(outputFile, download.GetContent()); err != nil {
+			return fmt.Errorf("write --output-file: %w", err)
+		}
+		if r.JSON {
+			return writeProtoJSON(r.Stdout, response)
+		}
+		fmt.Fprintf(r.Stdout, "Downloaded %s to %s\n", download.GetFilename(), outputFile)
+		return nil
 	}
 	if r.JSON {
 		return writeProtoJSON(r.Stdout, response)
 	}
 	renderResponse(r.Stdout, response)
 	return nil
+}
+
+func writeDownloadedFile(path string, content []byte) error {
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
+}
+
+// setRequestForeground gives a one-shot command a lease-renewal window only
+// while the user is actively operating on that Codex. Watch and unwatch are
+// deliberately excluded: observing a Codex must not renew its management
+// lease.
+func (r *Runner) setRequestForeground(request *remotev1.Request) func() {
+	if r.Client == nil || request == nil {
+		return func() {}
+	}
+	var codexID string
+	switch body := request.GetRequest().(type) {
+	case *remotev1.Request_ListHistory:
+		codexID = body.ListHistory.GetCodexId()
+	case *remotev1.Request_StartTurn:
+		codexID = body.StartTurn.GetCodexId()
+	case *remotev1.Request_InterruptTurn:
+		codexID = body.InterruptTurn.GetCodexId()
+	case *remotev1.Request_RespondApproval:
+		codexID = body.RespondApproval.GetCodexId()
+	case *remotev1.Request_RespondUserInput:
+		codexID = body.RespondUserInput.GetCodexId()
+	case *remotev1.Request_UnmanageCodex:
+		codexID = body.UnmanageCodex.GetCodexId()
+	case *remotev1.Request_GetWorkspace:
+		codexID = body.GetWorkspace.GetCodexId()
+	case *remotev1.Request_ListWorkspaceEntries:
+		codexID = body.ListWorkspaceEntries.GetCodexId()
+	case *remotev1.Request_ReadWorkspaceTextFile:
+		codexID = body.ReadWorkspaceTextFile.GetCodexId()
+	case *remotev1.Request_WriteWorkspaceTextFile:
+		codexID = body.WriteWorkspaceTextFile.GetCodexId()
+	case *remotev1.Request_UploadWorkspaceEntry:
+		codexID = body.UploadWorkspaceEntry.GetCodexId()
+	case *remotev1.Request_DownloadWorkspaceEntry:
+		codexID = body.DownloadWorkspaceEntry.GetCodexId()
+	}
+	if codexID == "" {
+		return func() {}
+	}
+	r.Client.SetForegroundCodexIDs([]string{codexID})
+	return func() { r.Client.SetForegroundCodexIDs(nil) }
 }
 
 func (r *Runner) WatchRequest(ctx context.Context, request *remotev1.Request) error {
@@ -116,7 +189,23 @@ func (r *Runner) Execute(ctx context.Context, command string, args []string) err
 	if err != nil {
 		return err
 	}
-	return r.ExecuteRequest(ctx, request)
+	outputFile := ""
+	if command == "download-workspace-entry" {
+		outputFile = flagValue(args, "--output-file")
+	}
+	return r.ExecutePrepared(ctx, request, outputFile)
+}
+
+func flagValue(args []string, name string) string {
+	for i, arg := range args {
+		if arg == name && i+1 < len(args) {
+			return args[i+1]
+		}
+		if value, ok := strings.CutPrefix(arg, name+"="); ok {
+			return value
+		}
+	}
+	return ""
 }
 
 func (r *Runner) Watch(ctx context.Context, args []string) error {

@@ -50,6 +50,7 @@ export class HostTransport {
     this.socket = null;
     this.hello = null;
     this.closed = false;
+    this.foregroundCodexIds = [];
   }
 
   async connect(url) {
@@ -60,7 +61,7 @@ export class HostTransport {
     try {
       socket.send(encodeFrame({ clientHello: {
         clientId: this.clientId, clientRunId: this.clientRunId,
-        protocolVersion: { major: 1, minor: 0 }, clientName: "codex-remote-web", clientVersion: "0.1.0",
+        protocolVersion: { major: 1, minor: 1, patch: 2 }, clientName: "codex-remote-web", clientVersion: "0.1.0",
       } }));
     } catch (error) {
       helloWait.cancel(error);
@@ -87,10 +88,11 @@ export class HostTransport {
           if (framePayload(frame) !== "serverHello") throw new Error("first Host frame is not ServerHello");
           const hello = frame.serverHello;
           if (!hello.connectionId || !hello.hostId || !hello.hostRunId || !hello.runtime || !hello.capabilities) throw new Error("ServerHello is incomplete");
-          const protocolMinor = hello.protocolVersion?.minor;
-          if (hello.protocolVersion?.major !== 1 || (protocolMinor !== undefined && protocolMinor !== 0)) throw new Error("Host protocol must be 1.0");
+          if (hello.protocolVersion?.major !== 1 || hello.protocolVersion?.minor !== 1 || hello.protocolVersion?.patch !== 2) throw new Error("Host protocol must be 1.1.2");
           if (!hello.heartbeatIntervalMs || !hello.connectionTimeoutMs || !hello.maxFrameBytes) throw new Error("ServerHello timing and frame limits must be nonzero");
           if (BigInt(hello.connectionTimeoutMs) <= BigInt(hello.heartbeatIntervalMs)) throw new Error("connection timeout must exceed heartbeat interval");
+		  const workspace = hello.capabilities.workspace;
+		  if (workspace && (!workspace.maxTextFileBytes || !workspace.maxInlineUploadBytes || !workspace.maxInlineDownloadBytes || !workspace.maxArchiveExpandedBytes || !workspace.maxArchiveEntryCount)) throw new Error("workspace capability limits must all be nonzero");
           resolve(hello);
         } catch (error) { reject(error); }
       };
@@ -115,7 +117,7 @@ export class HostTransport {
       const payload = framePayload(frame);
       if (payload === "response") this.#response(frame.response);
       else if (payload === "event") this.onEvent?.(frame.event, this.hello.hostRunId);
-      else if (payload === "ping") this.send({ pong: { nonce: frame.ping.nonce, pingSentAtUnixMs: frame.ping.sentAtUnixMs, pongSentAtUnixMs: String(this.now()) } });
+      else if (payload === "ping") this.send({ pong: { nonce: frame.ping.nonce, pingSentAtUnixMs: frame.ping.sentAtUnixMs, pongSentAtUnixMs: String(this.now()), foregroundCodexIds: this.getForegroundCodexIds() } });
       else if (payload === "close") this.close(new Error(frame.close.message || "Host closed the protocol connection"));
       else if (payload !== "pong") throw new Error(`unexpected Host frame ${payload}`);
     } catch (error) { this.close(error); }
@@ -149,6 +151,12 @@ export class HostTransport {
     if (this.hello?.maxFrameBytes && BigInt(new TextEncoder().encode(raw).length) > BigInt(this.hello.maxFrameBytes)) throw new Error("encoded frame exceeds Host maximum");
     this.socket.send(raw);
   }
+
+  setForegroundCodexIds(ids) {
+    this.foregroundCodexIds = [...new Set((ids || []).filter((id) => typeof id === "string" && id !== ""))].sort();
+  }
+
+  getForegroundCodexIds() { return [...this.foregroundCodexIds]; }
 
   request(operation, payload, requestId) {
     if (this.pending.has(requestId) || this.retired.has(requestId)) return Promise.reject(new Error(`requestId already in flight or awaiting a late response: ${requestId}`));

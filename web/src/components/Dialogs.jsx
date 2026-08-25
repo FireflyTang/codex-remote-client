@@ -1,8 +1,31 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
-function Dialog({ title, onClose, children }) {
+export function Dialog({ title, onClose, children }) {
   useEffect(() => { const onKey = (event) => event.key === "Escape" && onClose(); window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey); }, [onClose]);
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}><section className="modal open-project-modal" role="dialog" aria-modal="true" aria-label={title}><header><h2>{title}</h2><button className="icon-button" type="button" aria-label="关闭" onClick={onClose}>×</button></header>{children}</section></div>;
+}
+
+export function LifecycleDialog({ action, codex, busy = false, error = "", onClose, onRename, onArchive, onForget }) {
+  const [title, setTitle] = useState(codex?.title || "");
+  const isRename = action === "rename";
+  const isForget = action === "forget";
+  const submit = async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    if (isRename) await onRename?.(title.trim());
+    else if (isForget) await onForget?.();
+    else await onArchive?.();
+  };
+  const heading = isRename ? "重命名 Codex" : isForget ? "忘记 Host 记录" : "休眠 Codex";
+  return <Dialog title={heading} onClose={() => !busy && onClose?.()}>
+    <form className="dialog-form lifecycle-dialog" onSubmit={submit}>
+      {isRename ? <label>标题<input autoFocus value={title} maxLength="200" onChange={(event) => setTitle(event.target.value)} placeholder="输入 Codex 标题" /></label>
+        : isForget ? <><p className="dialog-intro">将从这个 Host 的会话列表移除此 Codex 记录。</p><div className="lifecycle-warning"><strong>不会删除 native session 或工作目录。</strong><span>之后重新导入同一个 native session 时，Host 会创建一个新的 codex_id。</span></div></>
+        : <><p className="dialog-intro">休眠会停止 Host 对此 Codex 的自动管理和保留。</p><div className="lifecycle-note"><strong>这项操作可恢复。</strong><span>发送新任务会自动唤醒。</span></div></>}
+      {error && <div className="inline-error" role="alert">{error}</div>}
+      <footer><button type="button" className="secondary" disabled={busy} onClick={onClose}>取消</button><button type="submit" className={isForget ? "danger-button" : "primary"} disabled={busy || (isRename && !title.trim())}>{busy ? "处理中…" : isRename ? "保存标题" : isForget ? "忘记记录" : "休眠"}</button></footer>
+    </form>
+  </Dialog>;
 }
 
 const value = (item, camel, snake) => item?.[camel] || item?.[snake] || "";

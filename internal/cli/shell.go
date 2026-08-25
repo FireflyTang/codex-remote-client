@@ -23,6 +23,8 @@ func (r *Runner) Shell(ctx context.Context, input io.Reader, jsonMode bool) erro
 }
 
 func (r *Runner) humanShell(ctx context.Context, input io.Reader) error {
+	r.Client.SetForegroundCodexIDs(nil)
+	defer r.Client.SetForegroundCodexIDs(nil)
 	fmt.Fprintln(r.Stdout, "Codex Remote interactive shell. Type help for commands; quit exits.")
 	if hello := r.Client.ServerHello(); hello != nil {
 		fmt.Fprintf(r.Stdout, "Connected to Host %s (run %s).\n", hello.GetHostId(), hello.GetHostRunId())
@@ -106,7 +108,15 @@ func (r *Runner) humanShell(ctx context.Context, input io.Reader) error {
 			shellHelp(r.Stdout)
 			continue
 		}
-		if command == "use" {
+		if command == "clear" || command == "use" {
+			if command == "clear" || rest == "clear" {
+				stateMu.Lock()
+				currentCodex, activeTurn = "", ""
+				stateMu.Unlock()
+				r.Client.SetForegroundCodexIDs(nil)
+				fmt.Fprintln(r.Stdout, "Current Codex cleared.")
+				continue
+			}
 			if rest == "" {
 				fmt.Fprintln(r.Stderr, "use requires a Codex ID")
 				continue
@@ -118,6 +128,7 @@ func (r *Runner) humanShell(ctx context.Context, input io.Reader) error {
 			stateMu.Lock()
 			currentCodex = rest
 			stateMu.Unlock()
+			r.Client.SetForegroundCodexIDs([]string{rest})
 			fmt.Fprintf(r.Stdout, "Current Codex: %s (watch active)\n", rest)
 			continue
 		}
@@ -147,16 +158,26 @@ func (r *Runner) humanShell(ctx context.Context, input io.Reader) error {
 		}
 		renderResponse(r.Stdout, response)
 		stateMu.Lock()
+		selectedAfter := currentCodex
 		if created := response.GetCreateCodex(); created != nil && created.GetCodex() != nil {
 			currentCodex = created.GetCodex().GetCodexId()
+			selectedAfter = currentCodex
 		}
 		if imported := response.GetImportSession(); imported != nil && imported.GetCodex() != nil {
 			currentCodex = imported.GetCodex().GetCodexId()
+			selectedAfter = currentCodex
+		}
+		if unmanaged := response.GetUnmanageCodex(); unmanaged != nil && unmanaged.GetCodex().GetCodexId() == currentCodex {
+			currentCodex, activeTurn, selectedAfter = "", "", ""
+		}
+		if forgotten := response.GetForgetCodex(); forgotten != nil && forgotten.GetCodexId() == currentCodex {
+			currentCodex, activeTurn, selectedAfter = "", "", ""
 		}
 		if started := response.GetStartTurn(); started != nil {
 			activeTurn = started.GetTurnId()
 		}
 		stateMu.Unlock()
+		r.Client.SetForegroundCodexIDs(foregroundID(selectedAfter))
 		if created := response.GetCreateCodex(); created != nil && created.GetCodex() != nil {
 			if err := r.ensureWatch(ctx, created.GetCodex().GetCodexId()); err != nil {
 				fmt.Fprintf(r.Stderr, "automatic watch: %v\n", err)
@@ -221,6 +242,30 @@ func (r *Runner) humanRequest(command, rest, currentCodex, activeTurn string) (*
 			return nil, errors.New("history requires a Codex ID or current `use` context")
 		}
 		return BuildRequest("list-history", []string{"--codex-id", id}, r.Stderr)
+	case "unmanage":
+		id := rest
+		if id == "" {
+			id = currentCodex
+		}
+		if id == "" {
+			return nil, errors.New("unmanage requires a Codex ID or current `use` context")
+		}
+		return BuildRequest("unmanage-codex", []string{"--codex-id", id}, r.Stderr)
+	case "rename":
+		fields := strings.Fields(rest)
+		if len(fields) < 2 {
+			return nil, errors.New("rename requires a Codex ID and title")
+		}
+		return BuildRequest("rename-codex", []string{"--codex-id", fields[0], "--title", strings.Join(fields[1:], " ")}, r.Stderr)
+	case "forget":
+		id := rest
+		if id == "" {
+			id = currentCodex
+		}
+		if id == "" {
+			return nil, errors.New("forget requires a Codex ID or current `use` context")
+		}
+		return BuildRequest("forget-codex", []string{"--codex-id", id}, r.Stderr)
 	case "ask":
 		if currentCodex == "" {
 			return nil, errors.New("select a Codex with `use` before ask")
@@ -245,6 +290,13 @@ func (r *Runner) humanRequest(command, rest, currentCodex, activeTurn string) (*
 	default:
 		return nil, fmt.Errorf("unknown shell command %q; type help", command)
 	}
+}
+
+func foregroundID(id string) []string {
+	if id == "" {
+		return nil
+	}
+	return []string{id}
 }
 
 func (r *Runner) humanApproval(currentCodex, raw string) (*remotev1.Request, error) {
@@ -387,10 +439,14 @@ func shellHelp(w io.Writer) {
   codexes                      List managed Codexes
   create DIR [title]           Create and select a Codex
   import SESSION_ID [source]   Import and select a session
-  use CODEX_ID                 Select the current Codex
+  use CODEX_ID|clear           Select the current Codex, or clear selection
+  clear                        Clear the current Codex selection
   watch [CODEX_ID]             Watch current/specified Codex
   ask TEXT                     Start a turn and stream its events
   history [CODEX_ID]           Show history
+  unmanage [CODEX_ID]          Release the management lease
+  rename CODEX_ID TITLE         Change a Codex display title
+  forget [CODEX_ID]             Delete an unmanaged Codex Host record
   interrupt [TURN_ID]          Interrupt current/latest turn
   approve [CODEX] ID DECISION  Resolve an allowed pending approval
   answer [CODEX] ID Q=OPT,...   Select option IDs (supports multi-select)
@@ -500,6 +556,8 @@ func (r *Runner) jsonShell(ctx context.Context, input io.Reader) error {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
+				clearForeground := r.setRequestForeground(request)
+				defer clearForeground()
 				response, err := r.Call(workerCtx, request)
 				if err != nil {
 					writeJSON(map[string]any{"kind": "error", "requestId": request.GetRequestId(), "error": err.Error()})
@@ -606,6 +664,42 @@ func requestFromShell(in shellInput) (*remotev1.Request, error) {
 	case "respondUserInput":
 		body := &remotev1.RespondUserInputRequest{}
 		request.Request = &remotev1.Request_RespondUserInput{RespondUserInput: body}
+		target = body
+	case "unmanageCodex":
+		body := &remotev1.UnmanageCodexRequest{}
+		request.Request = &remotev1.Request_UnmanageCodex{UnmanageCodex: body}
+		target = body
+	case "renameCodex":
+		body := &remotev1.RenameCodexRequest{}
+		request.Request = &remotev1.Request_RenameCodex{RenameCodex: body}
+		target = body
+	case "forgetCodex":
+		body := &remotev1.ForgetCodexRequest{}
+		request.Request = &remotev1.Request_ForgetCodex{ForgetCodex: body}
+		target = body
+	case "getWorkspace":
+		body := &remotev1.GetWorkspaceRequest{}
+		request.Request = &remotev1.Request_GetWorkspace{GetWorkspace: body}
+		target = body
+	case "listWorkspaceEntries":
+		body := &remotev1.ListWorkspaceEntriesRequest{}
+		request.Request = &remotev1.Request_ListWorkspaceEntries{ListWorkspaceEntries: body}
+		target = body
+	case "readWorkspaceTextFile":
+		body := &remotev1.ReadWorkspaceTextFileRequest{}
+		request.Request = &remotev1.Request_ReadWorkspaceTextFile{ReadWorkspaceTextFile: body}
+		target = body
+	case "writeWorkspaceTextFile":
+		body := &remotev1.WriteWorkspaceTextFileRequest{}
+		request.Request = &remotev1.Request_WriteWorkspaceTextFile{WriteWorkspaceTextFile: body}
+		target = body
+	case "uploadWorkspaceEntry":
+		body := &remotev1.UploadWorkspaceEntryRequest{}
+		request.Request = &remotev1.Request_UploadWorkspaceEntry{UploadWorkspaceEntry: body}
+		target = body
+	case "downloadWorkspaceEntry":
+		body := &remotev1.DownloadWorkspaceEntryRequest{}
+		request.Request = &remotev1.Request_DownloadWorkspaceEntry{DownloadWorkspaceEntry: body}
 		target = body
 	default:
 		return nil, fmt.Errorf("unknown RPC type %q", in.Type)

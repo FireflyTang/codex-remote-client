@@ -228,6 +228,159 @@ func (c *Client) RespondUserInput(ctx context.Context, id string, in *remotev1.R
 	return r.GetRespondUserInput(), nil
 }
 
+func (c *Client) UnmanageCodex(ctx context.Context, id string, in *remotev1.UnmanageCodexRequest) (*remotev1.UnmanageCodexResponse, error) {
+	if in == nil {
+		return nil, errorsNilRequest("UnmanageCodex")
+	}
+	r, err := c.Do(ctx, &remotev1.Request{RequestId: id, Request: &remotev1.Request_UnmanageCodex{UnmanageCodex: in}})
+	if err != nil {
+		return nil, err
+	}
+	if err = responseError(r); err != nil {
+		return nil, err
+	}
+	if r.GetUnmanageCodex() == nil {
+		return nil, responseMismatch("UnmanageCodex")
+	}
+	return r.GetUnmanageCodex(), nil
+}
+
+func (c *Client) RenameCodex(ctx context.Context, id string, in *remotev1.RenameCodexRequest) (*remotev1.RenameCodexResponse, error) {
+	if in == nil {
+		return nil, errorsNilRequest("RenameCodex")
+	}
+	r, err := c.Do(ctx, &remotev1.Request{RequestId: id, Request: &remotev1.Request_RenameCodex{RenameCodex: in}})
+	if err != nil {
+		return nil, err
+	}
+	if err = responseError(r); err != nil {
+		return nil, err
+	}
+	if r.GetRenameCodex() == nil {
+		return nil, responseMismatch("RenameCodex")
+	}
+	return r.GetRenameCodex(), nil
+}
+
+func (c *Client) ForgetCodex(ctx context.Context, id string, in *remotev1.ForgetCodexRequest) (*remotev1.ForgetCodexResponse, error) {
+	if in == nil {
+		return nil, errorsNilRequest("ForgetCodex")
+	}
+	r, err := c.Do(ctx, &remotev1.Request{RequestId: id, Request: &remotev1.Request_ForgetCodex{ForgetCodex: in}})
+	if err != nil {
+		return nil, err
+	}
+	if err = responseError(r); err != nil {
+		return nil, err
+	}
+	if r.GetForgetCodex() == nil {
+		return nil, responseMismatch("ForgetCodex")
+	}
+	return r.GetForgetCodex(), nil
+}
+
+func (c *Client) GetWorkspace(ctx context.Context, id string, in *remotev1.GetWorkspaceRequest) (*remotev1.GetWorkspaceResponse, error) {
+	if in == nil {
+		return nil, errorsNilRequest("GetWorkspace")
+	}
+	r, err := c.Do(ctx, &remotev1.Request{RequestId: id, Request: &remotev1.Request_GetWorkspace{GetWorkspace: in}})
+	if err != nil {
+		return nil, err
+	}
+	if err = responseError(r); err != nil {
+		return nil, err
+	}
+	if r.GetGetWorkspace() == nil {
+		return nil, responseMismatch("GetWorkspace")
+	}
+	return r.GetGetWorkspace(), nil
+}
+
+func (c *Client) ListWorkspaceEntries(ctx context.Context, id string, in *remotev1.ListWorkspaceEntriesRequest) (*remotev1.ListWorkspaceEntriesResponse, error) {
+	if in == nil {
+		return nil, errorsNilRequest("ListWorkspaceEntries")
+	}
+	r, err := c.Do(ctx, &remotev1.Request{RequestId: id, Request: &remotev1.Request_ListWorkspaceEntries{ListWorkspaceEntries: in}})
+	if err != nil {
+		return nil, err
+	}
+	if err = responseError(r); err != nil {
+		return nil, err
+	}
+	if r.GetListWorkspaceEntries() == nil {
+		return nil, responseMismatch("ListWorkspaceEntries")
+	}
+	return r.GetListWorkspaceEntries(), nil
+}
+
+func (c *Client) ReadWorkspaceTextFile(ctx context.Context, id string, in *remotev1.ReadWorkspaceTextFileRequest) (*remotev1.ReadWorkspaceTextFileResponse, error) {
+	if in == nil {
+		return nil, errorsNilRequest("ReadWorkspaceTextFile")
+	}
+	r, err := c.Do(ctx, &remotev1.Request{RequestId: id, Request: &remotev1.Request_ReadWorkspaceTextFile{ReadWorkspaceTextFile: in}})
+	if err != nil {
+		return nil, err
+	}
+	if err = responseError(r); err != nil {
+		return nil, err
+	}
+	if r.GetReadWorkspaceTextFile() == nil {
+		return nil, responseMismatch("ReadWorkspaceTextFile")
+	}
+	return r.GetReadWorkspaceTextFile(), nil
+}
+
+func (c *Client) WriteWorkspaceTextFile(ctx context.Context, id string, in *remotev1.WriteWorkspaceTextFileRequest) (*remotev1.WriteWorkspaceTextFileResponse, error) {
+	if in == nil {
+		return nil, errorsNilRequest("WriteWorkspaceTextFile")
+	}
+	r, err := c.Do(ctx, &remotev1.Request{RequestId: id, Request: &remotev1.Request_WriteWorkspaceTextFile{WriteWorkspaceTextFile: in}})
+	if err != nil {
+		return nil, err
+	}
+	if err = responseError(r); err != nil {
+		return nil, err
+	}
+	if r.GetWriteWorkspaceTextFile() == nil {
+		return nil, responseMismatch("WriteWorkspaceTextFile")
+	}
+	return r.GetWriteWorkspaceTextFile(), nil
+}
+
+func (c *Client) UploadWorkspaceEntry(ctx context.Context, id string, in *remotev1.UploadWorkspaceEntryRequest) (*remotev1.UploadWorkspaceEntryResponse, error) {
+	if in == nil {
+		return nil, errorsNilRequest("UploadWorkspaceEntry")
+	}
+	r, err := c.Do(ctx, &remotev1.Request{RequestId: id, Request: &remotev1.Request_UploadWorkspaceEntry{UploadWorkspaceEntry: in}})
+	if err != nil {
+		return nil, err
+	}
+	if err = responseError(r); err != nil {
+		return nil, err
+	}
+	if r.GetUploadWorkspaceEntry() == nil {
+		return nil, responseMismatch("UploadWorkspaceEntry")
+	}
+	return r.GetUploadWorkspaceEntry(), nil
+}
+
+func (c *Client) DownloadWorkspaceEntry(ctx context.Context, id string, in *remotev1.DownloadWorkspaceEntryRequest) (*remotev1.DownloadWorkspaceEntryResponse, error) {
+	if in == nil {
+		return nil, errorsNilRequest("DownloadWorkspaceEntry")
+	}
+	r, err := c.Do(ctx, &remotev1.Request{RequestId: id, Request: &remotev1.Request_DownloadWorkspaceEntry{DownloadWorkspaceEntry: in}})
+	if err != nil {
+		return nil, err
+	}
+	if err = responseError(r); err != nil {
+		return nil, err
+	}
+	if r.GetDownloadWorkspaceEntry() == nil {
+		return nil, responseMismatch("DownloadWorkspaceEntry")
+	}
+	return r.GetDownloadWorkspaceEntry(), nil
+}
+
 func responseMismatch(operation string) error {
 	return fmt.Errorf("%w: %s response payload mismatch", ErrProtocol, operation)
 }

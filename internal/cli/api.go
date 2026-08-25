@@ -17,5 +17,6 @@ type Client interface {
 	IsWatching(codexID string) bool
 	Reconnect(context.Context) error
 	ServerHello() *remotev1.ServerHello
+	SetForegroundCodexIDs([]string)
 	Close() error
 }

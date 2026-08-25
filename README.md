@@ -58,14 +58,18 @@ embedded Tailnet transport.
 
 The right panel separates **Project files** from **Task context**. Task context
 shows the current directory, state, pending work, turn file changes, warnings,
-and identifiers. Project files is currently an explicit capability placeholder:
-the Host protocol does not yet provide arbitrary file-list or file-read RPCs,
-and Codex Remote does not create a separate client-side sandbox.
+and identifiers. When the Host advertises workspace capability, Project files
+can browse directories, read and edit text files, upload a regular file or ZIP,
+and download entries. Reads and downloads remain available while work is active;
+edits and uploads require the Host's quiescence gate. These are bounded inline
+operations: the Host advertises the text, upload, download, ZIP expansion, and
+ZIP-entry limits, and the UI displays the upload/download limits it can enforce.
+It does not create a separate client-side sandbox.
 
 ## Linux reference client
 
 The Linux client provides a human-friendly interactive shell and one-shot
-commands for all Codex Remote v1 Host RPCs.
+commands for all Codex Remote v1.1.2 Host RPCs.
 
 ## Connection model
 
@@ -121,6 +125,9 @@ import SESSION_ID [source]   Import and select an existing session
 use CODEX_ID                 Select a Codex
 ask TEXT                     Start a turn and stream events
 history [CODEX_ID]           Show turn history
+unmanage [CODEX_ID]          Archive a Codex management lease
+rename CODEX_ID TITLE        Change a Codex display title
+forget [CODEX_ID]            Delete an unmanaged Host record
 interrupt [TURN_ID]          Interrupt a turn
 reconnect                    Reconnect and restore watches
 ```
@@ -138,7 +145,7 @@ make build
 
 The protocol authority is
 [`FireflyTang/codex-remote-protocol`](https://github.com/FireflyTang/codex-remote-protocol).
-This client is pinned to its `v1.0.0` release and imports the generated Go
+This client is pinned to its `v1.1.2` release and imports the generated Go
 module directly; it does not keep a local `.proto` or generated Go copy.
 `make check` verifies the pinned release and its committed, descriptor-derived
 Web schema before running the Go test suite. See
@@ -151,11 +158,12 @@ tests; normal use goes through embedded `tsnet`.
 ## Current scope
 
 Both clients target a personal Linux-hosted demo. Unit tests and independent
-fake-Host black-box tests are included. Validation of the Web client against a
-real Codex Remote Host over a real Tailnet is still a follow-up integration
-step.
+fake-Host black-box tests are included. Opt-in real-Host CLI smoke/full
+integration is available in this repository; see [real Host CLI integration](docs/integration.md).
+Validation of the Web client against a real Codex Remote Host over a real
+Tailnet remains a separate integration step.
 
-The current Host protocol does not provide session rename, session deletion,
-or arbitrary project file-list/read operations. The Web UI therefore does not
-expose those actions yet; it can display file changes and diffs already carried
-by turn events.
+V1.1.2 provides display-title rename plus deletion of unmanaged Host records,
+and bounded workspace list/read/write/upload/download RPCs. Forget leaves the
+native session intact. The Web UI surfaces workspace actions only when the Host
+advertises workspace capability and its quiescence gate permits mutation.

@@ -47,6 +47,19 @@ func TestWatchCursorPairingResetAndResume(t *testing.T) {
 	}
 }
 
+func TestCodexForgottenRemovesWatchedState(t *testing.T) {
+	s := resetStore(t, 4)
+	if err := s.Apply(event(5, &remotev1.Event_CodexForgotten{CodexForgotten: &remotev1.CodexForgotten{}}), "run"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.CurrentView("c"); ok || s.IsWatching("c") {
+		t.Fatal("forgotten Codex remains in local state")
+	}
+	if _, ok := s.Cursor("c"); ok {
+		t.Fatal("forgotten Codex retained replay cursor")
+	}
+}
+
 func TestManualResumedWatchWithoutSnapshotCreatesHonestPartialState(t *testing.T) {
 	s := NewStore()
 	seq := uint64(10)
@@ -303,6 +316,8 @@ func event(seq uint64, body any) *remotev1.Event {
 	e := &remotev1.Event{CodexId: "c", EventSeq: seq, OccurredAtUnixMs: int64(seq * 10)}
 	switch body := body.(type) {
 	case *remotev1.Event_CodexUpdated:
+		e.Event = body
+	case *remotev1.Event_CodexForgotten:
 		e.Event = body
 	case *remotev1.Event_TurnUpdated:
 		e.Event = body

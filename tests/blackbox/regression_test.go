@@ -73,6 +73,8 @@ func TestTypedSideEffectRequestIDReplayAndConflict(t *testing.T) {
 		{"interrupt-turn", []string{"--codex-id", "codex-1", "--turn-id", "turn-live"}, []string{"--codex-id", "codex-1", "--turn-id", "turn-other"}},
 		{"respond-approval", []string{"--codex-id", "codex-1", "--approval-id", "approval-1", "--decision", "allow"}, []string{"--codex-id", "codex-1", "--approval-id", "approval-1", "--decision", "deny"}},
 		{"respond-user-input", []string{"--codex-id", "codex-1", "--request-id", "input-1", "--select", "choice=a"}, []string{"--codex-id", "codex-1", "--request-id", "input-1", "--select", "choice=b"}},
+		{"rename-codex", []string{"--codex-id", "codex-1", "--title", "one"}, []string{"--codex-id", "codex-1", "--title", "changed"}},
+		{"forget-codex", []string{"--codex-id", "codex-1"}, []string{"--codex-id", "codex-other"}},
 	}
 	for index, tt := range tests {
 		t.Run(tt.command, func(t *testing.T) {

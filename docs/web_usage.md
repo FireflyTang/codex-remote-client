@@ -82,10 +82,11 @@ The right panel has two tabs:
 
 - **任务上下文** shows the selected Codex directory and state, pending request
   count, file changes reported by the current turn, warnings, and identifiers.
-- **项目文件** currently explains that the Host protocol has no arbitrary file
-  list or file read RPC. It is a capability placeholder, not a working file
-  browser and not a separate sandbox. File changes and unified diffs delivered
-  by turn events remain visible in the task timeline and task context.
+- **项目文件** is available when the Host advertises workspace capability. It
+  browses entries, opens bounded text files for editing, uploads a regular file
+  or ZIP, and downloads entries. The Host supplies the inline text/upload/
+  download and ZIP limits; saves and uploads remain gated until active agents
+  stop. It is not a separate client-side sandbox.
 
 To run work, type a task in the composer and click **发送** or press
 `Ctrl+Enter` (`Command+Enter` on macOS). The timeline renders agent messages,
@@ -142,7 +143,6 @@ the real Host implementation or requiring a Tailnet login.
   happen only after browser code can run again.
 - A real Tailnet login plus real Codex Remote Host has not yet been exercised
   as a joint integration test.
-- The current protocol has no session rename, session deletion, or arbitrary
-  project file-list/read/download operations. The **项目文件** tab is an honest
-  capability placeholder; the UI can still show file changes and diffs supplied
-  by Codex turn events.
+- V1.1.2 provides display-title rename, deletion of sleeping Host records, and
+  bounded project workspace list/read/write/upload/download operations. The
+  **项目文件** tab is shown only when the Host advertises that capability.

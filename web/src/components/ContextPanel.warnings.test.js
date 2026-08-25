@@ -1,7 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  canOpenWorkspaceText,
+  canSaveWorkspaceText,
   isRoutineUnmappedAppServerWarning,
   visibleWarnings,
+  resolveRequestedWorkspaceFile,
+  workspaceEntryForPath,
+  workspaceSupported,
 } from "./ContextPanel.jsx";
 
 const warning = (message, code = "WARNING_CODE_UNSPECIFIED") => ({ code, message });
@@ -9,6 +14,34 @@ const unmapped = (method, payload) =>
   `unmapped app-server event ${method}: ${typeof payload === "string" ? payload : JSON.stringify(payload)}`;
 
 describe("ContextPanel warning noise filtering", () => {
+  it("gates workspace UI and text mutations from explicit Host metadata", () => {
+    expect(workspaceSupported(undefined)).toBe(false);
+    expect(workspaceSupported({ maxInlineUploadBytes: "1" })).toBe(true);
+    expect(canOpenWorkspaceText({ textViewable: false })).toBe(false);
+    expect(canOpenWorkspaceText({ textViewable: true })).toBe(true);
+    expect(canSaveWorkspaceText({ textEditable: true }, { mutationStatus: "WORKSPACE_MUTATION_STATUS_ALLOWED" })).toBe(true);
+    expect(canSaveWorkspaceText({ textEditable: false }, { mutationStatus: "WORKSPACE_MUTATION_STATUS_ALLOWED" })).toBe(false);
+    expect(canSaveWorkspaceText({ textEditable: true }, { mutationStatus: "WORKSPACE_MUTATION_STATUS_BUSY" })).toBe(false);
+    const workspace = { directoriesByPath: { "": { entries: [{ relativePath: "src/app.js", revision: "r1" }] } } };
+    expect(workspaceEntryForPath(workspace, "src/app.js")?.revision).toBe("r1");
+  });
+
+  it("reads an uncached nested workspace link directly without listing its parent", async () => {
+    const controller = { readWorkspaceTextFile: vi.fn(async (codexId, relativePath) => ({ entry: { relativePath, textViewable: true } })) };
+    await expect(resolveRequestedWorkspaceFile(controller, "c", { directoriesByPath: {} }, "nested/deep/note.txt")).resolves.toMatchObject({ loaded: true, entry: { relativePath: "nested/deep/note.txt" } });
+    expect(controller.readWorkspaceTextFile).toHaveBeenCalledWith("c", "nested/deep/note.txt");
+  });
+
+  it("recognizes formal and known lease warnings without changing other formal warnings", () => {
+    const fakeLeaseWarning = warning("Management lease expires soon", "WARNING_CODE_MANAGEMENT_EXPIRING_SOON");
+    const fieldLeaseWarning = warning("Codex management lease is expiring soon", "WARNING_CODE_UNSPECIFIED");
+    expect(visibleWarnings([fakeLeaseWarning, fieldLeaseWarning], { managementState: "MANAGEMENT_STATE_UNMANAGED" })).toEqual([]);
+    const visible = visibleWarnings([fakeLeaseWarning, fieldLeaseWarning, warning("runtime remains visible", "WARNING_CODE_RUNTIME_RESTARTED")], { managementState: "MANAGEMENT_STATE_EXPIRING_SOON" });
+    expect(visible.map((item) => item.message)).toEqual(["管理租约即将到期，Codex 将进入休眠", "管理租约即将到期，Codex 将进入休眠", "runtime remains visible"]);
+    expect(visible.map((item) => item.message).join(" ")).not.toContain("Management lease expires soon");
+    expect(visible.map((item) => item.message).join(" ")).not.toContain("Codex management lease is expiring soon");
+  });
+
   it("hides token-usage statistics regardless of payload shape", () => {
     const actual = unmapped("thread/tokenUsage/updated", {
       threadId: "thread-1",

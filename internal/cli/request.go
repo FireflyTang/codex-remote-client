@@ -198,9 +198,192 @@ func BuildRequest(command string, args []string, stderr io.Writer) (*remotev1.Re
 		return &remotev1.Request{Request: &remotev1.Request_RespondApproval{RespondApproval: &remotev1.RespondApprovalRequest{CodexId: *codexID, ApprovalId: *approvalID, Decision: parsed}}}, noArgs(fs)
 	case "respond-user-input":
 		return buildUserInput(args, stderr)
+	case "unmanage-codex":
+		fs := commandFlags(command, stderr)
+		codexID := fs.String("codex-id", "", "Codex ID")
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if *codexID == "" {
+			return nil, errors.New("--codex-id is required")
+		}
+		return &remotev1.Request{Request: &remotev1.Request_UnmanageCodex{UnmanageCodex: &remotev1.UnmanageCodexRequest{CodexId: *codexID}}}, noArgs(fs)
+	case "rename-codex":
+		fs := commandFlags(command, stderr)
+		codexID := fs.String("codex-id", "", "Codex ID")
+		title := fs.String("title", "", "new display title")
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if *codexID == "" || *title == "" {
+			return nil, errors.New("--codex-id and --title are required")
+		}
+		return &remotev1.Request{Request: &remotev1.Request_RenameCodex{RenameCodex: &remotev1.RenameCodexRequest{CodexId: *codexID, Title: *title}}}, noArgs(fs)
+	case "forget-codex":
+		fs := commandFlags(command, stderr)
+		codexID := fs.String("codex-id", "", "Codex ID")
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if *codexID == "" {
+			return nil, errors.New("--codex-id is required")
+		}
+		return &remotev1.Request{Request: &remotev1.Request_ForgetCodex{ForgetCodex: &remotev1.ForgetCodexRequest{CodexId: *codexID}}}, noArgs(fs)
+	case "get-workspace":
+		fs := commandFlags(command, stderr)
+		codexID := fs.String("codex-id", "", "Codex ID")
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if *codexID == "" {
+			return nil, errors.New("--codex-id is required")
+		}
+		return &remotev1.Request{Request: &remotev1.Request_GetWorkspace{GetWorkspace: &remotev1.GetWorkspaceRequest{CodexId: *codexID}}}, noArgs(fs)
+	case "list-workspace-entries":
+		fs := commandFlags(command, stderr)
+		codexID := fs.String("codex-id", "", "Codex ID")
+		directory := fs.String("directory", "", "workspace-relative directory")
+		size, token := pageFlags(fs)
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if *codexID == "" {
+			return nil, errors.New("--codex-id is required")
+		}
+		return &remotev1.Request{Request: &remotev1.Request_ListWorkspaceEntries{ListWorkspaceEntries: &remotev1.ListWorkspaceEntriesRequest{CodexId: *codexID, RelativeDirectory: *directory, Page: page(*size, *token)}}}, noArgs(fs)
+	case "read-workspace-text-file":
+		fs := commandFlags(command, stderr)
+		codexID := fs.String("codex-id", "", "Codex ID")
+		path := fs.String("path", "", "workspace-relative file path")
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if *codexID == "" || *path == "" {
+			return nil, errors.New("--codex-id and --path are required")
+		}
+		return &remotev1.Request{Request: &remotev1.Request_ReadWorkspaceTextFile{ReadWorkspaceTextFile: &remotev1.ReadWorkspaceTextFileRequest{CodexId: *codexID, RelativePath: *path}}}, noArgs(fs)
+	case "write-workspace-text-file":
+		return buildWriteWorkspaceTextFile(args, stderr)
+	case "upload-workspace-entry":
+		return buildUploadWorkspaceEntry(args, stderr)
+	case "download-workspace-entry":
+		fs := commandFlags(command, stderr)
+		codexID := fs.String("codex-id", "", "Codex ID")
+		path := fs.String("path", "", "workspace-relative entry path")
+		fs.String("output-file", "", "local output path (optional; otherwise prints response)")
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if *codexID == "" || *path == "" {
+			return nil, errors.New("--codex-id and --path are required")
+		}
+		return &remotev1.Request{Request: &remotev1.Request_DownloadWorkspaceEntry{DownloadWorkspaceEntry: &remotev1.DownloadWorkspaceEntryRequest{CodexId: *codexID, RelativePath: *path}}}, noArgs(fs)
 	default:
 		return nil, fmt.Errorf("unknown command %q", command)
 	}
+}
+
+func workspaceCondition(raw string) (remotev1.WorkspaceWriteCondition, error) {
+	switch strings.ToLower(raw) {
+	case "create-only":
+		return remotev1.WorkspaceWriteCondition_WORKSPACE_WRITE_CONDITION_CREATE_ONLY, nil
+	case "replace-only":
+		return remotev1.WorkspaceWriteCondition_WORKSPACE_WRITE_CONDITION_REPLACE_ONLY, nil
+	case "upsert":
+		return remotev1.WorkspaceWriteCondition_WORKSPACE_WRITE_CONDITION_UPSERT, nil
+	default:
+		return 0, errors.New("--condition must be create-only, replace-only, or upsert")
+	}
+}
+
+func buildWriteWorkspaceTextFile(args []string, stderr io.Writer) (*remotev1.Request, error) {
+	fs := commandFlags("write-workspace-text-file", stderr)
+	codexID := fs.String("codex-id", "", "Codex ID")
+	path := fs.String("path", "", "workspace-relative file path")
+	text := fs.String("text", "", "UTF-8 content")
+	contentFile := fs.String("content-file", "", "local UTF-8 content file")
+	revision := fs.String("expected-revision", "", "current entry revision")
+	token := fs.String("expected-quiescence-token", "", "current workspace quiescence token")
+	condition := fs.String("condition", "upsert", "create-only, replace-only, or upsert")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	textSet, fileSet := false, false
+	fs.Visit(func(flag *flag.Flag) {
+		textSet = textSet || flag.Name == "text"
+		fileSet = fileSet || flag.Name == "content-file"
+	})
+	if *codexID == "" || *path == "" || textSet == fileSet {
+		return nil, errors.New("--codex-id and --path are required; use exactly one of --text or --content-file")
+	}
+	if err := noArgs(fs); err != nil {
+		return nil, err
+	}
+	content := *text
+	if *contentFile != "" {
+		data, err := os.ReadFile(*contentFile)
+		if err != nil {
+			return nil, fmt.Errorf("read --content-file: %w", err)
+		}
+		content = string(data)
+	}
+	parsed, err := workspaceCondition(*condition)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateWorkspaceMutationPreconditions(parsed, *revision, *token); err != nil {
+		return nil, err
+	}
+	return &remotev1.Request{Request: &remotev1.Request_WriteWorkspaceTextFile{WriteWorkspaceTextFile: &remotev1.WriteWorkspaceTextFileRequest{CodexId: *codexID, RelativePath: *path, Utf8Text: content, ExpectedRevision: *revision, ExpectedQuiescenceToken: *token, Condition: parsed}}}, nil
+}
+
+func buildUploadWorkspaceEntry(args []string, stderr io.Writer) (*remotev1.Request, error) {
+	fs := commandFlags("upload-workspace-entry", stderr)
+	codexID := fs.String("codex-id", "", "Codex ID")
+	destination := fs.String("destination", "", "workspace-relative target path")
+	contentFile := fs.String("content-file", "", "local file or ZIP path")
+	kind := fs.String("kind", "file", "file or zip")
+	token := fs.String("expected-quiescence-token", "", "current workspace quiescence token")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if *codexID == "" || *destination == "" || *contentFile == "" {
+		return nil, errors.New("--codex-id, --destination, and --content-file are required")
+	}
+	if err := noArgs(fs); err != nil {
+		return nil, err
+	}
+	content, err := os.ReadFile(*contentFile)
+	if err != nil {
+		return nil, fmt.Errorf("read --content-file: %w", err)
+	}
+	if *token == "" {
+		return nil, errors.New("--expected-quiescence-token is required for workspace uploads")
+	}
+	uploadKind := remotev1.WorkspaceUploadKind_WORKSPACE_UPLOAD_KIND_REGULAR_FILE
+	if strings.EqualFold(*kind, "zip") {
+		uploadKind = remotev1.WorkspaceUploadKind_WORKSPACE_UPLOAD_KIND_ZIP_DIRECTORY
+	} else if !strings.EqualFold(*kind, "file") {
+		return nil, errors.New("--kind must be file or zip")
+	}
+	return &remotev1.Request{Request: &remotev1.Request_UploadWorkspaceEntry{UploadWorkspaceEntry: &remotev1.UploadWorkspaceEntryRequest{CodexId: *codexID, DestinationPath: *destination, Kind: uploadKind, Content: content, ExpectedQuiescenceToken: *token}}}, nil
+}
+
+func validateWorkspaceMutationPreconditions(condition remotev1.WorkspaceWriteCondition, revision, quiescenceToken string) error {
+	if quiescenceToken == "" {
+		return errors.New("--expected-quiescence-token is required for workspace mutations")
+	}
+	switch condition {
+	case remotev1.WorkspaceWriteCondition_WORKSPACE_WRITE_CONDITION_CREATE_ONLY:
+		if revision != "" {
+			return errors.New("--expected-revision must be empty with --condition=create-only")
+		}
+	case remotev1.WorkspaceWriteCondition_WORKSPACE_WRITE_CONDITION_REPLACE_ONLY:
+		if revision == "" {
+			return errors.New("--expected-revision is required with --condition=replace-only")
+		}
+	}
+	return nil
 }
 
 func pageFlags(fs *flag.FlagSet) (*uint, *string) {
